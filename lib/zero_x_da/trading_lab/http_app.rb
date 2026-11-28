@@ -103,10 +103,17 @@ module ZeroXDA
         replay = CopyReplay.new(options)
         key = JSON.generate([code, options.transform_keys(&:to_s).sort, experiment])
         entry = @copies_cache.fetch(key) do
-          available = @positions_cache.fetch(code) { @leaders.positions(code) }
+          history = @positions_cache.fetch(code) { @leaders.position_history(code) }
+          available = history.fetch("positions")
           positions = replay.select(available)
           quotes = replay.quoted? ? @quotes.call(positions, replay.delay_ms) : nil
           result = replay.call(positions, quotes)
+          result["history_coverage"] = history.fetch("coverage").merge(
+            "selected" => positions.size, "excluded_by_selection" => available.size - positions.size,
+            "selection" => "latest_by_open_time", "simulated_period" => result.fetch("period"),
+            "copied" => result.fetch("copied"), "rejected" => result.fetch("rejected"),
+            "missing_fill_quotes" => replay.quoted? ? result.fetch("rejections").fetch("no_quote", 0) : nil
+          )
           portfolio = { "ending_cash" => result["equity"], "equity" => result["equity"], "open_positions" => {} }
           { data: { "unique_code" => code, "positions_available" => available.size }.merge(result), lock: Mutex.new, run_id: nil,
             run: { kind: "copy_replay", subject: code, options: options, input: positions, result: result, portfolio: portfolio, experiment: experiment } }
