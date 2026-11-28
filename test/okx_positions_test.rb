@@ -46,6 +46,18 @@ class OkxPositionsTest < Minitest::Test
     assert_equal 1, single.size
   end
 
+  def test_history_distinguishes_exhaustion_from_page_limit
+    full = (1..100).map { |id| row(id) }
+    api, = client([full])
+    coverage = api.position_history(CODE, max_pages: 1).fetch("coverage")
+    assert_equal ["page_limit_reached", 100, 1, false], coverage.values_at("pagination", "retrieved", "pages_fetched", "total_history_known")
+    api, = client([full, []])
+    history = api.position_history(CODE)
+    assert_equal ["exhausted", 100, 2, false], history.fetch("coverage").values_at("pagination", "retrieved", "pages_fetched", "total_history_known")
+    api, = client([[]])
+    assert_equal({ "from" => nil, "to" => nil }, api.position_history(CODE).dig("coverage", "retrieved_period"))
+  end
+
   def test_rejects_untrusted_rows_and_arguments
     api, = client([])
     assert_raises(ArgumentError) { api.positions("../x") }
