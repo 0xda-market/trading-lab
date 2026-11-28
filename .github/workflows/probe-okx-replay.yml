@@ -38,7 +38,36 @@ jobs:
           lab = ZeroXDA::TradingLab
           begin
             Timeout.timeout(150) do
-              leaders = lab::OkxLeadTraders.new
+              upstream = lab::OkxPublic.default_transport
+              shape = lambda do |value|
+                case value
+                when nil then "missing"
+                when "" then "empty"
+                when "0" then "zero"
+                when /\A\d{13}\z/ then "milliseconds"
+                when /\A\d{10}\z/ then "seconds"
+                when String then "other_string"
+                else "non_string"
+                end
+              end
+              transport = lambda do |uri|
+                response = upstream.call(uri)
+                if uri.path == lab::OkxLeadTraders::POSITIONS_PATH && response.first == 200
+                  document = JSON.parse(response.last)
+                  rows = document["data"]
+                  if rows.is_a?(Array)
+                    invalid = rows.select { |row| row.is_a?(Hash) && shape.call(row["closeTime"]) != "milliseconds" }
+                    patterns = invalid.group_by do |row|
+                      price = row["closeAvgPx"]
+                      [shape.call(row["closeTime"]), price.nil? ? "missing" : price == "" ? "empty" : price == "0" ? "zero" : "present"]
+                    end
+                    puts JSON.generate(stage: "raw_history_shape", total: rows.size, invalid_close_time: invalid.size,
+                                       patterns: patterns.map { |(time, price), group| { close_time: time, close_price: price, count: group.size } })
+                  end
+                end
+                response
+              end
+              leaders = lab::OkxLeadTraders.new(transport: transport)
               trader = leaders.ranks("sort" => "pnl_ratio", "limit" => "20").fetch("traders").find { |row| row["nickname"] == ENV.fetch("PROBE_NICKNAME") }
               unless trader
                 puts JSON.generate(status: "nickname_not_in_top_20")
