@@ -99,6 +99,7 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal [[ALICE, "Fixed-Explorer-Auto", CODE, "2", "long", "BTC-USDT-SWAP"]],
                    pending.map { |item| item.values_at("owner_ref", "label", "unique_code", "sub_position_id", "side", "instrument") }
       assert_equal "20.000", pending.first["detection_lag_seconds"]
+      assert_equal ["opened", true, {}], pending.first.values_at("kind", "subscribed", "payload")
       assert_equal 1, @notes.acknowledge([{ "id" => Integer(pending.first["id"], 10), "outcome" => "sent" }])
       assert_empty @notes.pending
       assert_equal 0, @notes.acknowledge([{ "id" => Integer(pending.first["id"], 10), "outcome" => "undeliverable" }]), "the first outcome stays"
@@ -172,6 +173,74 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_suggestions_reach_chosen_owners_without_a_subscription_and_only_once
+    with_database do
+      queue = lambda do |**options|
+        @store.with do |db|
+          Notes.queue(db, kind: "suggestion", unique_code: OTHER, dedupe_key: "suggestion:2026-11-28:#{OTHER}", at: T0,
+                          payload: { "label" => "Agave", "pnl_ratio_change_1d" => "0.08" }, **options)
+        end
+      end
+      assert_equal 2, queue.call(to: [ALICE, BOB])
+      assert_equal 0, queue.call(to: [ALICE]), "the same suggestion is queued once per owner"
+      rows = @notes.pending
+      assert_equal [["suggestion", ALICE, "Agave", false], ["suggestion", BOB, "Agave", false]],
+                   rows.map { |item| item.values_at("kind", "owner_ref", "label", "subscribed") }
+      assert_equal({ "label" => "Agave", "pnl_ratio_change_1d" => "0.08" }, rows.first["payload"])
+      @notes.subscribe(ALICE, OTHER, "Mine")
+      assert_equal [true, "Mine"], @notes.pending.first.values_at("subscribed", "label"), "the owner's own label wins once subscribed"
+      assert @notes.subscribed?(ALICE, OTHER)
+      refute @notes.subscribed?(BOB, OTHER)
+    end
+  end
+
+  def test_trader_news_is_handed_out_only_while_the_owner_follows_the_trader
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Lead")
+      @store.with do |db|
+        assert_equal 1, Notes.queue(db, kind: "loss_streak", unique_code: CODE, dedupe_key: "loss_streak:#{CODE}:7", at: T0, to: :subscribers,
+                                        payload: { "losses" => %w[-0.031 -0.012] })
+      end
+      assert_equal ["loss_streak"], @notes.pending.map { |item| item["kind"] }
+      @notes.unsubscribe(ALICE, CODE)
+      assert_empty @notes.pending
+    end
+  end
+
+  def test_queueing_rejects_unknown_kinds_payloads_and_owners
+    with_database do
+      @store.with do |db|
+        assert_raises(ArgumentError) { Notes.queue(db, kind: "rumour", unique_code: CODE, dedupe_key: "x", at: T0, to: [ALICE]) }
+        assert_raises(ArgumentError) { Notes.queue(db, kind: "suggestion", unique_code: CODE, dedupe_key: "x", at: T0, to: [ALICE], payload: []) }
+        assert_raises(ArgumentError) { Notes.queue(db, kind: "suggestion", unique_code: CODE, dedupe_key: "x", at: T0, to: ["nope"]) }
+        assert_equal 0, Notes.queue(db, kind: "suggestion", unique_code: CODE, dedupe_key: "x", at: T0, to: [])
+      end
+    end
+  end
+
+  def summary_client(pnl, stats, code: "0")
+    transport = lambda do |uri|
+      rows = uri.path.end_with?("public-pnl") ? pnl : stats
+      [200, JSON.generate("code" => code, "msg" => code == "0" ? "" : "This futures lead trader doesn't exist", "data" => rows)]
+    end
+    Lab::OkxLeadTraders.new(transport: transport, clock: -> { 0.0 }, sleeper: ->(_) {}, throttle: { lock: Mutex.new, last_request_at: nil })
+  end
+
+  def test_the_trader_summary_reads_the_latest_90_day_record
+    day = 86_400_000
+    pnl = [{ "beginTs" => (1_795_795_200_000).to_s, "pnl" => "676717.6", "pnlRatio" => "5.5235" },
+           { "beginTs" => (1_795_795_200_000 + day).to_s, "pnl" => "692347.6", "pnlRatio" => "5.6511" }]
+    stats = [{ "winRatio" => "0.5238", "profitDays" => "22", "lossDays" => "20", "ccy" => "USDT" }]
+    summary = summary_client(pnl, stats).trader_summary(CODE)
+    assert_equal ["692347.6", "5.6511", "0.1276", "0.5238", 22, 20, 90], summary.values_at("pnl_90d", "pnl_ratio_90d", "pnl_ratio_change_1d",
+                                                                                  "win_ratio_90d", "profit_days_90d", "loss_days_90d", "window_days")
+    assert_equal "2026-11-28T16:00:00.000Z", summary["as_of"]
+    assert_raises(Lab::OkxLeadTraders::Error) { summary_client(pnl, []).trader_summary(CODE) }
+    assert_raises(ArgumentError) { summary_client(pnl, stats).trader_summary("../x") }
+    error = assert_raises(Notes::Unobservable) { Notes.new(nil, okx: summary_client([], [], code: "59269")).summary(CODE) }
+    assert_match(/59269/, error.message)
+  end
+
   def test_acknowledgements_are_validated
     with_database do
       assert_raises(ArgumentError) { @notes.acknowledge([]) }
@@ -238,6 +307,15 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal 422, call(app, "GET", "/v1/watch/notifications", owner: nil, query: "limit=0").first
 
       assert_equal [200, true], call(app, "DELETE", "/v1/watch/subscriptions/#{CODE}").then { |s, b| [s, b.dig("data", "removed")] }
+      summarising = Object.new
+      summarising.define_singleton_method(:trader_summary) do |code|
+        raise Lab::OkxLeadTraders::Error, "OKX error 59269: gone" if code == OTHER
+        { "unique_code" => code, "pnl_ratio_90d" => "5.6511" }
+      end
+      summary_app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: summarising)
+      assert_equal [200, "5.6511"], call(summary_app, "GET", "/v1/watch/traders/#{CODE}/summary", owner: nil).then { |s, b| [s, b.dig("data", "pnl_ratio_90d")] }
+      assert_equal [422, "trader_unobservable"], call(summary_app, "GET", "/v1/watch/traders/#{OTHER}/summary", owner: nil).then { |s, b| [s, b["error"]] }
+      assert_equal 404, call(summary_app, "GET", "/v1/watch/traders/../summary", owner: nil).first
       assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil, leaders: okx), "GET", "/v1/watch/subscriptions").first
     end
   end

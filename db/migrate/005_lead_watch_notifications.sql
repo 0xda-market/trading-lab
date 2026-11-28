@@ -14,15 +14,22 @@ CREATE TABLE trading_lab.lead_watch_subscriptions (
 
 CREATE INDEX lead_watch_subscriptions_by_trader ON trading_lab.lead_watch_subscriptions (unique_code);
 
--- Outbox: one row per opening an owner should be told about, written in the same transaction
--- as the opening itself and only when the opening passed the freshness policy. Rows are not a
--- cursor: a consumer asks for what is undelivered, so a row that commits late is not skipped.
+-- Outbox: one row per thing an owner should be told. `opened` is a fresh opening of a trader
+-- the owner follows (written in the same transaction as the opening, only when it passed the
+-- freshness policy); `loss_streak` and `suggestion` carry their facts in `payload`. Rows are
+-- not a cursor: a consumer asks for what is undelivered, so a row that commits late is not
+-- skipped. `dedupe_key` makes queueing the same thing twice for one owner a no-op.
 CREATE TABLE trading_lab.lead_watch_notifications (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  event_id bigint NOT NULL REFERENCES trading_lab.lead_position_events (id),
+  kind text NOT NULL CHECK (kind IN ('opened', 'loss_streak', 'suggestion')),
   owner_ref text NOT NULL CHECK (owner_ref ~ '^[0-9a-f]{64}$'),
+  unique_code text NOT NULL CHECK (unique_code ~ '^([0-9A-Za-z]{16}|[0-9]{18})$'),
+  event_id bigint REFERENCES trading_lab.lead_position_events (id),
+  dedupe_key text NOT NULL CHECK (char_length(dedupe_key) BETWEEN 1 AND 200),
+  payload jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
   created_at timestamptz NOT NULL,
-  UNIQUE (event_id, owner_ref)
+  UNIQUE (owner_ref, dedupe_key),
+  CHECK ((kind = 'opened') = (event_id IS NOT NULL))
 );
 
 -- What the consumer did with a notification: sent it, or could not deliver it (the owner is

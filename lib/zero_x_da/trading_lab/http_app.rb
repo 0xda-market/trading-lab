@@ -39,6 +39,7 @@ module ZeroXDA
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
       WATCH_ACKS_PATH = "/v1/watch/notifications/acks"
+      WATCH_TRADER_SUMMARY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/summary\z}
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
@@ -67,11 +68,12 @@ module ZeroXDA
         run_id = route.first == "GET" && RUN_PATH.match(route.last)&.captures&.first
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
         subscription = %w[PUT DELETE].include?(route.first) && WATCH_SUBSCRIPTION_PATH.match(route.last)&.captures&.first
+        summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || run_id || job_id || subscription
+        return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
@@ -86,6 +88,7 @@ module ZeroXDA
         return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH].include?(route.last)
         return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
         return watch_notifications(env["QUERY_STRING"].to_s) if route.last == WATCH_NOTIFICATIONS_PATH
+        return reply(200, status: "ok", data: watch_notifications_store.summary(summary_code)) if summary_code
         return leaders(env["QUERY_STRING"].to_s) if route.first == "GET"
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES

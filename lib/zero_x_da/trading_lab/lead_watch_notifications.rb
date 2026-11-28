@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # frozen_string_literal: true
 
+require "json"
 require "time"
 require_relative "research_store"
 require_relative "okx_lead_traders"
@@ -50,16 +51,35 @@ module ZeroXDA
         [true, "fresh"]
       end
 
+      KINDS = %w[opened loss_streak suggestion].freeze
+
       # Queues `event` (just inserted with `event_id`) for every current subscriber of its
       # trader, inside the caller's transaction. Returns the number of notifications queued.
       def self.enqueue(db, event, event_id:, observed_at:, previous_read_at:)
         eligible, = eligible(event, observed_at: observed_at, previous_read_at: previous_read_at)
         return 0 unless eligible
-        db.exec_params(
-          "INSERT INTO #{S}.lead_watch_notifications (event_id, owner_ref, created_at) " \
-          "SELECT $1, owner_ref, $2 FROM #{S}.lead_watch_subscriptions WHERE unique_code = $3 ON CONFLICT DO NOTHING",
-          [event_id, observed_at.utc.iso8601(6), event.fetch("unique_code")]
-        ).cmd_tuples
+        queue(db, kind: "opened", unique_code: event.fetch("unique_code"), dedupe_key: "opened:#{event_id}",
+                  at: observed_at, event_id: event_id, to: :subscribers)
+      end
+
+      # Queues one notification of `kind` about `unique_code` for each owner in `to` (an Array of
+      # owner references) or, with `to: :subscribers`, for everyone who follows the trader now.
+      # The same `dedupe_key` is queued at most once per owner. Runs in the caller's transaction.
+      def self.queue(db, kind:, unique_code:, dedupe_key:, at:, to:, payload: {}, event_id: nil)
+        raise ArgumentError, "kind must be one of #{KINDS.join(', ')}" unless KINDS.include?(kind)
+        raise ArgumentError, "payload must be an object" unless payload.is_a?(Hash)
+        values = [kind, unique_code, event_id, dedupe_key, JSON.generate(payload), at.utc.iso8601(6)]
+        insert = "INSERT INTO #{S}.lead_watch_notifications (kind, unique_code, event_id, dedupe_key, payload, created_at, owner_ref) "
+        if to == :subscribers
+          db.exec_params("#{insert}SELECT $1, $2, $3, $4, $5::jsonb, $6, owner_ref FROM #{S}.lead_watch_subscriptions " \
+                         "WHERE unique_code = $2 ON CONFLICT DO NOTHING", values).cmd_tuples
+        else
+          owners = Array(to).map(&:to_s)
+          raise ArgumentError, "owner reference is invalid" unless owners.all? { |owner| OWNER.match?(owner) }
+          return 0 if owners.empty?
+          db.exec_params("#{insert}SELECT $1, $2, $3, $4, $5::jsonb, $6, unnest($7::text[]) ON CONFLICT DO NOTHING",
+                         values + ["{#{owners.join(',')}}"]).cmd_tuples
+        end
       end
 
       def initialize(store, okx: OkxLeadTraders.new, clock: -> { Time.now.utc })
@@ -89,13 +109,7 @@ module ZeroXDA
         raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(unique_code.to_s)
         label = label.to_s.strip
         raise ArgumentError, "label must be 1 to 64 printable characters" unless LABEL.match?(label)
-        read = begin
-          @okx.current_positions(unique_code)
-        rescue OkxLeadTraders::Error => error
-          # OKX answers 59269 for a trader whose positions it does not serve: watching would be in vain.
-          raise Unobservable, error.message if error.message.include?("59269")
-          raise
-        end
+        read = observable { @okx.current_positions(unique_code) }
         hidden = read.fetch("positions").count { |position| position["hidden"] }
         at = @clock.call.iso8601(6)
         @store.with do |db|
@@ -137,21 +151,34 @@ module ZeroXDA
         end
       end
 
-      # Undelivered notifications still inside the delivery window, oldest first, for every owner
-      # whose subscription still exists. A consumer acknowledges each one it handled.
+      # Undelivered notifications still inside the delivery window, oldest first. News about a
+      # trader (`opened`, `loss_streak`) is handed out only while the owner still follows that
+      # trader; a `suggestion` is about a trader the owner does not follow yet. `subscribed`
+      # says whether the owner follows the trader now, so a consumer can offer the right button.
+      # A consumer acknowledges each one it handled.
       def pending(limit: MAX_BATCH)
         raise ArgumentError, "limit must be 1..#{MAX_BATCH}" unless limit.is_a?(Integer) && (1..MAX_BATCH).cover?(limit)
         now = @clock.call
         @store.with do |db|
           db.exec_params(
-            "SELECT n.id, n.owner_ref, s.label, e.unique_code, e.sub_position_id, e.instrument, e.side, e.leverage, e.open_price, e.size, " \
+            "SELECT n.id, n.kind, n.owner_ref, n.unique_code, n.payload, n.created_at, COALESCE(s.label, n.payload->>'label') AS label, " \
+            "s.owner_ref IS NOT NULL AS subscribed, e.sub_position_id, e.instrument, e.side, e.leverage, e.open_price, e.size, " \
             "e.exchange_opened_at, e.observed_at, round(EXTRACT(EPOCH FROM e.observed_at - e.exchange_opened_at)::numeric, 3) AS detection_lag_seconds " \
-            "FROM #{S}.lead_watch_notifications n JOIN #{S}.lead_position_events e ON e.id = n.event_id " \
-            "JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = e.unique_code " \
+            "FROM #{S}.lead_watch_notifications n LEFT JOIN #{S}.lead_position_events e ON e.id = n.event_id " \
+            "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \
             "LEFT JOIN #{S}.lead_watch_deliveries d ON d.notification_id = n.id " \
-            "WHERE d.notification_id IS NULL AND n.created_at > $1 ORDER BY n.id LIMIT $2",
+            "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL) " \
+            "ORDER BY n.id LIMIT $2",
             [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit]
-          ).to_a
+          ).map { |row| row.merge("payload" => JSON.parse(row["payload"]), "subscribed" => row["subscribed"] == "t") }
+        end
+      end
+
+      # Whether `owner` follows `unique_code` now.
+      def subscribed?(owner, unique_code)
+        owner = owner!(owner)
+        @store.with do |db|
+          db.exec_params("SELECT 1 FROM #{S}.lead_watch_subscriptions WHERE owner_ref = $1 AND unique_code = $2", [owner, unique_code.to_s]).ntuples.positive?
         end
       end
 
@@ -184,7 +211,21 @@ module ZeroXDA
       class Limit < StandardError; end
       class Unobservable < StandardError; end
 
+      # The trader's 90-day record for a consumer to show next to a subscription.
+      def summary(unique_code)
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(unique_code.to_s)
+        observable { @okx.trader_summary(unique_code) }
+      end
+
       private
+
+      # OKX answers 59269 for a trader it does not serve: watching or summarising would be in vain.
+      def observable
+        yield
+      rescue OkxLeadTraders::Error => error
+        raise Unobservable, error.message if error.message.include?("59269")
+        raise
+      end
 
       def owner!(owner)
         raise ArgumentError, "owner reference is invalid" unless OWNER.match?(owner.to_s)
