@@ -48,22 +48,42 @@ module ZeroXDA
       # Closed lead positions of the last 3 months (OKX public-subpositions-history), oldest first.
       # Reads at most MAX_POSITION_PAGES pages of 100, paging backwards with `after`.
       def positions(unique_code, max_pages: MAX_POSITION_PAGES)
+        position_history(unique_code, max_pages: max_pages).fetch("positions")
+      end
+
+      # Exhaustion refers only to the public API, not to all of the trader’s activity.
+      def position_history(unique_code, max_pages: MAX_POSITION_PAGES)
         raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
         raise ArgumentError, "max_pages must be 1..#{MAX_POSITION_PAGES}" unless max_pages.is_a?(Integer) && (1..MAX_POSITION_PAGES).cover?(max_pages)
         rows = []
         after = nil
+        pages_fetched = 0
+        exhausted = false
         max_pages.times do
           query = { "instType" => "SWAP", "uniqueCode" => unique_code.to_s, "limit" => "100" }
           query["after"] = after if after
           data = @okx.data(POSITIONS_PATH, query)
           page = data.map { |row| position(row, unique_code.to_s) }
           rows.concat(page)
-          break if page.size < 100
+          pages_fetched += 1
+          if page.size < 100
+            exhausted = true
+            break
+          end
           after = page.map { |row| row["sub_position_id"] }.min_by(&:to_i)
         end
         unique = rows.uniq { |row| row["sub_position_id"] }
         raise Error, "OKX returned duplicate positions" unless unique.size == rows.size
-        rows.sort_by { |row| [row["opened_at_ms"], row["sub_position_id"].to_i] }
+        positions = rows.sort_by { |row| [row["opened_at_ms"], row["sub_position_id"].to_i] }
+        { "positions" => positions, "coverage" => {
+          "source" => "okx_public_closed_swap_positions", "source_window" => "last_3_months",
+          "pages_fetched" => pages_fetched, "page_limit" => max_pages, "page_size" => 100,
+          "pagination" => exhausted ? "exhausted" : "page_limit_reached",
+          "total_history_known" => false,
+          "retrieved" => positions.size,
+          "retrieved_period" => { "from" => positions.map { |row| row["opened_at"] }.min,
+                                  "to" => positions.map { |row| row["closed_at"] }.max }
+        } }
       end
 
       private
