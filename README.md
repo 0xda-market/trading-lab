@@ -98,6 +98,18 @@ Limits of the model:
 - A quoted replay reads up to 120 candle pages from OKX (20 requests per 2 s per IP), so the first call for a trader can take tens of seconds; the result is cached for 5 minutes. When the positions need more pages than that, the call returns 422 and asks for a lower `max_positions`.
 - It is paper only, with no orders.
 
+### Run a copy replay as a background job
+
+A cold quoted replay can take longer than a caller's read timeout, so a caller can submit it as a bounded background job instead of holding one request open. `POST /v1/paper/copy-replays` stays as it was.
+
+- `POST /v1/paper/copy-replay-jobs` takes the same body as `copy-replays` and answers `202` with `{"status":"ok","data":{"job_id":"<32 hex>","state":"queued"}}`. `GET /v1/paper/copy-replay-jobs/<job_id>` answers `200` with `state` `queued`, `running`, `succeeded` (with the replay under `data`, identical to the synchronous result) or `failed` (with `error`).
+- Both calls need the bearer token and an `X-Trading-Replay-Owner` header of 64 hex characters. The caller derives it as an opaque reference (an HMAC of its own user id), never the id itself. A job is visible only to the owner that submitted it: any other owner, an expired job and a job lost by a restart are the same `404 copy_job_not_found`. A missing or malformed owner is `422`.
+- The same owner submitting the same request while it is queued or running gets the existing job back. Two jobs run at a time with two more queued; beyond that `503 copy_jobs_busy`. A job has 180 s to finish (`replay_deadline_exceeded`), and a finished result is kept for 15 minutes with at most 32 retained jobs.
+- Failed jobs name their cause: `upstream_rate_limited`, `upstream_unavailable` (OKX network or 408/5xx failure after the retry), `upstream_data_error` (OKX answered with data that failed validation), `store_unavailable`, `invalid_request`, `replay_deadline_exceeded` or `replay_internal_error`. A failed job never carries a partial or estimated result, and the replay never falls back to the leader's prices.
+- Reads of OKX lead positions and candles are retried once after a transient failure: a network error, HTTP 408/500/502/503/504 (after 0.5 s) or rate limiting (after 2 s). Malformed or unexpected data is never retried.
+
+Jobs live in the memory of one process. A restart loses every outstanding job and the caller must submit again. Failures are logged with the job id and a failure kind only, never the owner reference or the request.
+
 ## Research store (PostgreSQL, optional)
 
 Set `TRADING_LAB_DATABASE_URL` to a `postgres://` URL and the service keeps a history of its research in schema `trading_lab`. Without the variable it computes exactly as before and keeps nothing.
