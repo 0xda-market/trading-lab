@@ -75,7 +75,7 @@ jobs:
               end
               history = leaders.position_history(trader.fetch("unique_code"))
               coverage = history.fetch("coverage")
-              puts JSON.generate(stage: "position_history", retrieved: coverage["retrieved"], pagination: coverage["pagination"])
+              puts JSON.generate(stage: "position_history", retrieved: coverage["retrieved"], excluded_without_close_time: coverage["excluded_without_close_time"], pagination: coverage["pagination"])
               replay = lab::CopyReplay.new("max_positions" => "5")
               positions = replay.select(history.fetch("positions"))
               quotes = lab::CopyQuotes.new.call(positions, replay.delay_ms)
