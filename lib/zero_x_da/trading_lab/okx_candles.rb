@@ -39,7 +39,7 @@ module ZeroXDA
         after = to_ms + 1
         loop do
           query = { "instId" => instrument.to_s, "bar" => bar, "after" => after.to_s, "before" => (from_ms - 1).to_s, "limit" => PAGE.to_s }
-          page = @okx.data(PATH, query, rows: Array).map { |row| candle(row, width, from_ms, after) }
+          page = @okx.data(PATH, query, rows: Array, retry_transient: true).map { |row| candle(row, width, from_ms, after) }
           break if page.empty?
           page.each { |row| bars[row["start_ms"]] = row if row.delete("confirmed") }
           oldest = page.map { |row| row["start_ms"] }.min

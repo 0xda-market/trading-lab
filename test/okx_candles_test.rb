@@ -43,6 +43,23 @@ class OkxCandlesTest < Minitest::Test
     assert_equal 2, requests.size
   end
 
+  def test_transient_failure_retries_once_but_invalid_data_does_not
+    requests = 0
+    replies = [[502, ""], [200, JSON.generate("code" => "0", "data" => [row(T0)])]]
+    sleeps = []
+    okx = Lab::OkxPublic.new(transport: ->(_) { requests += 1; replies.shift },
+                             clock: -> { 0.0 }, sleeper: ->(seconds) { sleeps << seconds }, min_interval: 0,
+                             throttle: { lock: Mutex.new, last_request_at: nil })
+    assert_equal 1, Lab::OkxCandles.new(okx: okx).range("BTC-USDT-SWAP", "1m", T0, T0).size
+    assert_equal 2, requests
+    assert_equal [0.5], sleeps
+
+    requests = 0
+    replies = [[200, "not JSON"]]
+    assert_raises(Lab::OkxPublic::Error) { Lab::OkxCandles.new(okx: okx).range("BTC-USDT-SWAP", "1m", T0, T0) }
+    assert_equal 1, requests
+  end
+
   def test_rejects_untrusted_rows_and_arguments
     api, = client([])
     assert_raises(ArgumentError) { api.range("BTC-USDT-SWAP", "2s", T0, T0) }

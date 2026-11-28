@@ -14,6 +14,7 @@ module ZeroXDA
     class OkxPublic
       class Error < StandardError; end
       class RateLimited < Error; end
+      class TransientError < Error; end
       class UnknownInstrument < Error; end
 
       ORIGIN = "https://www.okx.com"
@@ -42,7 +43,7 @@ module ZeroXDA
             end
           end
         rescue *NETWORK_ERRORS => error
-          raise Error, "OKX request failed: #{error.class}"
+          raise TransientError, "OKX request failed: #{error.class}"
         end
       end
 
@@ -67,6 +68,7 @@ module ZeroXDA
         throttle
         status, body = @transport.call(uri)
         raise RateLimited, "OKX rate limit reached" if status == 429
+        raise TransientError, "OKX responded with HTTP #{status}" if [408, 500, 502, 503, 504].include?(status)
         raise Error, "OKX responded with HTTP #{status}" unless status == 200
         raise Error, "OKX response is too large" if body.bytesize > MAX_BODY_BYTES # injected transports
         JSON.parse(body)
@@ -75,7 +77,8 @@ module ZeroXDA
       end
 
       # The `data` array of a successful envelope; `rows` is the class every element must have.
-      def data(path, query, rows: Hash)
+      def data(path, query, rows: Hash, retry_transient: false)
+        attempts = (attempts || 0) + 1
         document = get(path, query)
         raise Error, "OKX response is not an object" unless document.is_a?(Hash)
         code = document["code"].to_s
@@ -85,6 +88,10 @@ module ZeroXDA
         data = document["data"]
         raise Error, "OKX response has no data" unless data.is_a?(Array) && data.all?(rows)
         data
+      rescue RateLimited, TransientError => error
+        raise unless retry_transient && attempts < 2
+        @sleeper.call(error.is_a?(RateLimited) ? 2.0 : 0.5)
+        retry
       end
 
       private

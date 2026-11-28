@@ -9,6 +9,7 @@ require_relative "okx_lead_traders"
 require_relative "leaderboard_cache"
 require_relative "copy_replay"
 require_relative "copy_quotes"
+require_relative "copy_replay_jobs"
 require_relative "research_store"
 require_relative "market_tick_store"
 require_relative "telegram_signal_store"
@@ -22,6 +23,8 @@ module ZeroXDA
 
       LEADERS_PATH = "/v1/leaders/okx"
       COPY_PATH = "/v1/paper/copy-replays"
+      COPY_JOBS_PATH = "/v1/paper/copy-replay-jobs"
+      COPY_JOB_PATH = %r{\A/v1/paper/copy-replay-jobs/([0-9a-f]{32})\z}
       REPLAY_PATH = "/v1/paper/replays"
       RUNS_PATH = "/v1/research/runs"
       MARKET_SESSIONS_PATH = "/v1/market/sessions"
@@ -33,7 +36,7 @@ module ZeroXDA
       def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: OkxLeadTraders.new, leaders_cache: LeaderboardCache.new,
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
-                     environment: DeployEnvironment.from_env)
+                     environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new)
         raise ArgumentError, "TRADING_LAB_SERVICE_TOKEN is required" if token.to_s.empty?
         @token = token.to_s
         # /health names the deployment target only when one was declared, so an operator can
@@ -46,18 +49,24 @@ module ZeroXDA
         @quotes = quotes
         @copies_cache = copies_cache
         @store = store
+        @copy_jobs = copy_jobs
       end
 
       def call(env)
         return reply(200, @health) if env["REQUEST_METHOD"] == "GET" && env["PATH_INFO"] == "/health"
         route = [env["REQUEST_METHOD"], env["PATH_INFO"]]
         run_id = route.first == "GET" && RUN_PATH.match(route.last)&.captures&.first
-        known = [["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
+        job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
+        known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || run_id
+        return reply(404, error: "not_found") unless known || run_id || job_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
+        if job_id
+          job = @copy_jobs.get(env["HTTP_X_TRADING_REPLAY_OWNER"], job_id)
+          return job ? reply(200, status: "ok", data: job) : reply(404, error: "copy_job_not_found")
+        end
         return stored_run(Integer(run_id, 10)) if run_id
         return stored_runs(env["QUERY_STRING"].to_s) if route.last == RUNS_PATH
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
@@ -66,6 +75,7 @@ module ZeroXDA
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES
         document = JSON.parse(raw)
+        return submit_copy_job(document, env["HTTP_X_TRADING_REPLAY_OWNER"]) if route.last == COPY_JOBS_PATH
         return copy_replay(document) if route.last == COPY_PATH
         return reply(422, error: "invalid_request") unless document.is_a?(Hash) && document.key?("events") && (document.keys - %w[events options experiment]).empty?
         experiment = experiment(document)
@@ -74,6 +84,8 @@ module ZeroXDA
         portfolio = result.slice("ending_cash", "equity", "open_positions")
         run = record(kind: "paper_replay", options: options, input: document["events"], result: result, portfolio: portfolio, experiment: experiment)
         reply(200, { status: "ok", data: result }.merge(run))
+      rescue CopyReplayJobs::Busy
+        reply(503, error: "copy_jobs_busy")
       rescue ResearchStore::Unavailable
         reply(503, error: "store_unavailable")
       rescue JSON::ParserError
@@ -87,6 +99,37 @@ module ZeroXDA
       end
 
       private
+
+      def validate_copy_document!(document)
+        valid = document.is_a?(Hash) && document["unique_code"].is_a?(String) && (document.keys - %w[unique_code options experiment]).empty?
+        raise ArgumentError, "invalid copy replay request" unless valid
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(document["unique_code"])
+        experiment(document)
+        CopyReplay.new(document.fetch("options", {}))
+      end
+
+      def submit_copy_job(document, owner)
+        validate_copy_document!(document)
+        key = JSON.generate([document["unique_code"], document.fetch("options", {}).sort, document["experiment"]])
+        job = @copy_jobs.submit(owner, key) { copy_job_result(document) }
+        reply(202, status: "ok", data: job)
+      end
+
+      def copy_job_result(document)
+        status, _, body = copy_replay(document)
+        payload = JSON.parse(body.join)
+        status == 200 ? { "data" => payload.fetch("data") } : { "error" => payload.fetch("error") }
+      rescue ResearchStore::Unavailable
+        { "error" => "store_unavailable" }
+      rescue OkxLeadTraders::RateLimited
+        { "error" => "upstream_rate_limited" }
+      rescue OkxPublic::TransientError
+        { "error" => "upstream_unavailable" }
+      rescue OkxLeadTraders::Error
+        { "error" => "upstream_data_error" }
+      rescue ArgumentError, KeyError
+        { "error" => "invalid_request" }
+      end
 
       # Paper copy of a lead trader's real closed OKX positions; nothing is ordered. Quoting a
       # copy reads many candle pages, so the computed result is cached for the positions'

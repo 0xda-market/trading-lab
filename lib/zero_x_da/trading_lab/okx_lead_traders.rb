@@ -62,7 +62,7 @@ module ZeroXDA
         max_pages.times do
           query = { "instType" => "SWAP", "uniqueCode" => unique_code.to_s, "limit" => "100" }
           query["after"] = after if after
-          data = @okx.data(POSITIONS_PATH, query)
+          data = @okx.data(POSITIONS_PATH, query, retry_transient: true)
           page = data.map { |row| position(row, unique_code.to_s) }
           rows.concat(page)
           pages_fetched += 1
