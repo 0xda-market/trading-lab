@@ -187,7 +187,7 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab collect
 
 ## Lead position watcher (read-only)
 
-`watch-leaders` follows the open positions of public OKX lead traders and records every opening and close, so that a person can be told and then decide for themselves whether to act. It reads the public OKX endpoint [`public-current-subpositions`](https://www.okx.com/docs-v5/en/#order-book-trading-copy-trading-get-lead-trader-current-lead-positions) with no key, copies nothing and places no order.
+`watch-leaders` follows the open positions of public OKX lead traders and records every opening and every disappearance of a position, so that a person can be told and then decide for themselves whether to act. It reads the public OKX endpoint [`public-current-subpositions`](https://www.okx.com/docs-v5/en/#order-book-trading-copy-trading-get-lead-trader-current-lead-positions) with no key, copies nothing and places no order.
 
 ```sh
 TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab watch-leaders --leader 9A8534AB09862774 --leader 811846999954962957
@@ -195,23 +195,31 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab watch-l
 
 Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEADERS` (comma-separated unique codes). `--interval-seconds` (default 60, minimum 15) is the pause between cycles; `--once` runs one cycle. The shared throttle keeps OKX's documented 5 requests per 2 seconds per IP, so a cycle over 50 traders takes about 20 seconds before the pause.
 
-**What is recorded** (`lead_position_events`, append-only, migration 004). One row per change, stamped with the lab's own clock as `observed_at` and OKX's open time as `exchange_opened_at`:
+**What is recorded** (`lead_position_events`, append-only, migration 004). One row per change, stamped with the lab's own clock as `observed_at`, OKX's open time as `exchange_opened_at` and the trader's previous complete read as `previous_read_at`:
 - `baseline`: open at the first read of the trader. The first read is never an alert, so restarting the watcher or adding a trader cannot raise a flood of false openings; a trader with nothing open at that moment is still baselined.
 - `opened`: a sub-position id never seen for this trader after its baseline.
-- `closed`: an id missing from two consecutive complete reads. One failed or odd read records nothing, so an outage is never taken for a close. A close repeats what the position looked like when last seen and carries no close price.
-- `seen`: an id judged closed that reappeared. It is kept as evidence and never alerted.
+- `disappeared`: an id missing from two consecutive complete reads. This is an **inference**, not a confirmed close: no close time or price is known, `observed_at` is the lab's clock and never the exchange's close time, and closed history has the last word. One failed or odd read records nothing, so an outage is never taken for a disappearance.
+- `seen`: an id judged gone that reappeared. It is kept as evidence and never alerted.
 
 **What it cannot tell you.**
-- Detection is late by up to one interval plus whatever delay OKX adds before it publishes a position; the lab does not know that delay. Every `opened` row therefore carries `detection_lag_seconds` (observation minus OKX's open time) and `GET /v1/watch/leaders/lag` summarises it, overall and per trader. Measure it on the traders you intend to follow before relying on any alert.
-- OKX serves some positions with their details hidden: a blank instrument, price and open time. Such a row is recorded with `hidden: true` and no details, because its id still tells a new position from a known one. Some traders show every position hidden, which makes an alert useless for deciding anything.
-- A trader with 100 or more open positions fills OKX's page: the rest cannot be read and the page may reorder, so such a trader is skipped with a log line rather than risk false openings.
+- Detection is late by at least one cycle: the time to read every trader (about 0.4 s each under the shared throttle, so roughly 20 s for 50) plus `--interval-seconds`, plus whatever delay OKX adds before it publishes a position, which the lab does not know. Every `opened` row therefore carries `detection_lag_seconds` (observation minus OKX's open time) and `GET /v1/watch/leaders/lag` summarises it, overall and per trader. An open time ahead of the lab's clock is counted as a `clock_anomalies` entry and kept out of the statistics. Measure the lag on the traders you intend to follow before relying on any alert.
+- OKX serves some positions with their details hidden: a blank instrument, price and open time. Such a row is recorded with `hidden: true` and no details, because its id still tells a new position from a known one. Some traders show every position hidden, which makes an alert useless for deciding anything. A net-mode position of blank or zero size has no side; a side is never guessed.
+- A trader with 100 or more open positions fills OKX's page: the rest cannot be read and the page may reorder, so such a trader is skipped (status `full_page`) with a log line rather than risk false openings.
 - Leverage is shown as the leader's own and is never applied to a simulation.
 
 **Reading it** (private, bearer token, like every other route):
-- `GET /v1/watch/leaders/events?after=<id>&limit=<1..200>&unique_code=&kind=` returns events oldest first. A consumer keeps the last `id` it handled and passes it as `after`.
-- `GET /v1/watch/leaders/lag` returns `measured` and `unmeasured` openings with `min`, `median`, `p90` and `max` lag in seconds.
+- `GET /v1/watch/leaders/events?after=<id>&limit=<1..200>&unique_code=&kind=` returns events oldest first, with `detection_lag_seconds` for openings and `discovery_gap_seconds` (how long the trader had gone unread before the event). A consumer keeps the last `id` it handled and passes it as `after`.
+- `GET /v1/watch/leaders/lag` returns `measured`, `unmeasured` and `clock_anomalies` openings with `min`, `median`, `p90` and `max` lag in seconds.
+- `GET /v1/watch/leaders/status` returns, per trader, the latest attempt and its outcome (`ok`, `error` or `full_page`), the last error, the number of open positions at the last complete read and `complete_read_age_seconds`. A running process is not a healthy observation: this is what tells a stale or failing trader from a quiet one.
 
-The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification. A consumer such as the Telegram bot reads `events` and decides who is told.
+**Single writer.** Events are numbered by a sequence, which is not commit order. With several producers a consumer reading `id > after` could step past a row that has not committed yet, so run exactly one watcher. Parallel producers need serialized publication or an outbox with an acknowledged cursor first. The throttle is also per process: another process on the same IP (the Trading Lab service answering leaderboard requests) is not coordinated with the watcher.
+
+**Before it may notify anyone (not done here).** This is a measurement foundation, not a notification system. A consumer must still:
+- apply an explicit freshness policy to every opening: require a valid `exchange_opened_at`, a `detection_lag_seconds` and a `discovery_gap_seconds` within it, so a position first seen after an outage or a reactivation is not announced as new;
+- treat `disappeared` as unconfirmed until closed history confirms it, and never take `observed_at` for the exchange's close time;
+- wait for `updated`/`revealed` events: a known id is never refreshed today, so a partial reduction, a size change or a position whose details become visible is not recorded.
+
+The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification.
 
 ## Deployment targets
 

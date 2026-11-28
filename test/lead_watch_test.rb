@@ -73,6 +73,13 @@ class LeadWatchTest < Minitest::Test
     assert_equal 100, api.current_positions(CODE)["positions"].size
   end
 
+  def test_a_net_position_never_gets_a_guessed_side
+    api, = client([row(1, posSide: "net", subPos: "-3"), row(2, posSide: "net", subPos: "4"), row(3, posSide: "net", subPos: ""),
+                   row(4, posSide: "net", subPos: "0"), hidden_row(5).merge("posSide" => "net")])
+    sides = api.current_positions(CODE)["positions"].to_h { |item| [item["sub_position_id"], item["side"]] }
+    assert_equal({ "1" => "short", "2" => "long", "3" => nil, "4" => nil, "5" => nil }, sides)
+  end
+
   def test_rejects_untrusted_rows_and_arguments
     assert_raises(Lab::OkxLeadTraders::Error) { client([row(1, code: OTHER)]).first.current_positions(CODE) }
     assert_raises(Lab::OkxLeadTraders::Error) { client([row(1), row(1)]).first.current_positions(CODE) }
@@ -101,16 +108,16 @@ class LeadWatchTest < Minitest::Test
     assert_equal [["opened", "2"]], events.map { |kind, item| [kind, item["sub_position_id"]] }
   end
 
-  def test_a_position_must_stay_missing_before_it_counts_as_closed
+  def test_a_position_must_stay_missing_before_it_counts_as_disappeared
     events, misses = plan([], open: %w[1])
     assert_empty events
     assert_equal({ "1" => 1 }, misses)
     events, misses = plan([], open: %w[1], misses: misses)
-    assert_equal [["closed", "1"]], events.map { |kind, item| [kind, item["sub_position_id"]] }
+    assert_equal [["disappeared", "1"]], events.map { |kind, item| [kind, item["sub_position_id"]] }
     assert_empty misses
   end
 
-  def test_a_reappearing_position_resets_its_count_and_a_closed_one_is_seen_not_reopened
+  def test_a_reappearing_position_resets_its_count_and_a_gone_one_is_seen_not_reopened
     _, misses = plan([], open: %w[1])
     events, misses = plan([position(1)], open: %w[1], misses: misses)
     assert_empty events
@@ -150,11 +157,11 @@ class LeadWatchTest < Minitest::Test
       opened = observe([position(1), position(2, instrument: "ETH-USDT-SWAP", opened_at: (T0 + 25).iso8601(3), opened_at_ms: (T0 + 25).to_i * 1000)], T0 + 33.5)
       assert_equal %w[opened], opened.map { |event| event["kind"] }
       assert_empty observe([position(2)], T0 + 40), "one missing read is not a close"
-      closed = observe([position(2)], T0 + 50)
-      assert_equal %w[closed], closed.map { |event| event["kind"] }
+      gone = observe([position(2)], T0 + 50)
+      assert_equal %w[disappeared], gone.map { |event| event["kind"] }
 
       rows = @watch.events
-      assert_equal %w[baseline opened closed], rows.map { |item| item["kind"] }
+      assert_equal %w[baseline opened disappeared], rows.map { |item| item["kind"] }
       assert_equal rows.map { |item| Integer(item["id"], 10) }.sort, rows.map { |item| Integer(item["id"], 10) }
       assert_equal "8.500", rows[1]["detection_lag_seconds"]
       assert_equal ["1", "BTC-USDT-SWAP", "long", "20", "f"], [rows[2]["sub_position_id"], rows[2]["instrument"], rows[2]["side"], rows[2]["leverage"].sub(/\.0+\z/, ""), rows[2]["hidden"]]
@@ -170,14 +177,14 @@ class LeadWatchTest < Minitest::Test
     end
   end
 
-  def test_a_closed_position_that_reappears_is_recorded_as_seen_and_never_alerted_again
+  def test_a_gone_position_that_reappears_is_recorded_as_seen_and_never_alerted_again
     with_database do
       observe([position(1)], T0)
       2.times { |index| observe([], T0 + 10 + index) }
-      assert_equal %w[closed], @watch.events.last(1).map { |item| item["kind"] }
+      assert_equal %w[disappeared], @watch.events.last(1).map { |item| item["kind"] }
       again = observe([position(1)], T0 + 30)
       assert_equal %w[seen], again.map { |event| event["kind"] }
-      assert_equal %w[baseline closed seen], @watch.events.map { |item| item["kind"] }
+      assert_equal %w[baseline disappeared seen], @watch.events.map { |item| item["kind"] }
     end
   end
 
@@ -192,7 +199,7 @@ class LeadWatchTest < Minitest::Test
       assert_nil stored["instrument"]
       assert_nil stored["detection_lag_seconds"]
       lag = @watch.lag.find { |item| item["unique_code"].nil? }
-      assert_equal %w[0 1], [lag["measured"], lag["unmeasured"]]
+      assert_equal %w[0 1 0], [lag["measured"], lag["unmeasured"], lag["clock_anomalies"]]
     end
   end
 
@@ -248,10 +255,13 @@ class LeadWatchTest < Minitest::Test
       4.times { lab.cycle }
       assert_equal 1, @watch.events(unique_code: CODE, kind: "baseline").size
       assert_equal %w[2], @watch.events(unique_code: CODE, kind: "opened").map { |item| item["sub_position_id"] }
-      assert_empty @watch.events(unique_code: CODE, kind: "closed"), "two failed reads must not close the position"
+      assert_empty @watch.events(unique_code: CODE, kind: "disappeared"), "two failed reads must not make the position disappear"
       assert_equal %w[3], @watch.events(unique_code: OTHER, kind: "opened").map { |item| item["sub_position_id"] }
       assert_equal 2, log.count { |line| line.include?("HTTP 502") && line.include?(CODE) }
       assert(log.any? { |line| line.start_with?("lead watcher: OPENED #{CODE} BTC-USDT-SWAP") })
+      status = @watch.status(now: T0 + 3600).to_h { |item| [item["unique_code"], item] }
+      assert_equal "ok", status.fetch(CODE)["last_outcome"]
+      assert_equal "ok", status.fetch(OTHER)["last_outcome"]
     end
   end
 
@@ -272,6 +282,54 @@ class LeadWatchTest < Minitest::Test
     assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: ["../x"], store: store) }
     assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: [CODE], store: store, interval_seconds: 5) }
     assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: Array.new(51) { |index| format("%016X", index + 1) }, store: store) }
+  end
+
+  def test_an_unknown_side_is_stored_as_unknown
+    with_database do
+      observe([], T0)
+      observe([position(1, side: nil)], T0 + 5)
+      assert_nil @watch.events.last["side"]
+    end
+  end
+
+  def test_a_future_exchange_time_is_a_clock_anomaly_kept_out_of_the_lag_statistics
+    with_database do
+      observe([], T0)
+      observe([position(1, opened_at: (T0 + 200).iso8601(3)), position(2, opened_at: (T0 + 50).iso8601(3))], T0 + 60)
+      rows = @watch.events(kind: "opened")
+      assert_equal %w[-140.000 10.000], rows.map { |item| item["detection_lag_seconds"] }
+      total = @watch.lag.find { |item| item["unique_code"].nil? }
+      assert_equal ["1", "1", "10.000", "10.000", "10.000"], total.values_at("measured", "clock_anomalies", "min_seconds", "median_seconds", "max_seconds")
+    end
+  end
+
+  def test_every_event_carries_the_traders_previous_complete_read_so_a_stale_discovery_is_visible
+    with_database do
+      observe([position(1)], T0)
+      observe([position(1), position(2)], T0 + 30)
+      observe([position(1), position(2), position(3)], T0 + 30 + 3 * 3600)
+      rows = @watch.events
+      assert_equal [nil, T0 + 0, T0 + 30].map { |time| time && time.utc.strftime("%Y-%m-%d %H:%M:%S") }, rows.map { |item| item["previous_read_at"]&.slice(0, 19) }
+      assert_equal [nil, "30.000", "10800.000"], rows.map { |item| item["discovery_gap_seconds"] }
+    end
+  end
+
+  def test_status_tells_a_stale_failing_or_full_page_trader_from_a_quiet_one
+    with_database do
+      observe([position(1)], T0)
+      @watch.record_failure(CODE, T0 + 60, "OKX responded with HTTP 502 " + "x" * 500)
+      @watch.record_full_page(OTHER, T0 + 61)
+      by_code = @watch.status(now: T0 + 120).to_h { |item| [item["unique_code"], item] }
+      failed = by_code.fetch(CODE)
+      assert_equal ["error", "1", "120.000"], failed.values_at("last_outcome", "open_positions", "complete_read_age_seconds")
+      assert_equal 200, failed["last_error"].length
+      assert_equal T0.utc.strftime("%Y-%m-%d %H:%M:%S"), failed["last_complete_read_at"].slice(0, 19), "a failure keeps the last complete read"
+      full = by_code.fetch(OTHER)
+      assert_equal ["full_page", nil, nil], full.values_at("last_outcome", "last_complete_read_at", "complete_read_age_seconds")
+      observe([position(1)], T0 + 180)
+      healthy = @watch.status(now: T0 + 200).find { |item| item["unique_code"] == CODE }
+      assert_equal ["ok", nil, "20.000"], healthy.values_at("last_outcome", "last_error", "complete_read_age_seconds")
+    end
   end
 
   def call(app, path, query: "", token: "test-secret")
@@ -295,6 +353,9 @@ class LeadWatchTest < Minitest::Test
       assert_equal 422, call(app, "/v1/watch/leaders/events", query: "limit=0").first
       assert_equal 422, call(app, "/v1/watch/leaders/events", query: "secret=1").first
       assert_equal 422, call(app, "/v1/watch/leaders/lag", query: "limit=1").first
+      status, body = call(app, "/v1/watch/leaders/status")
+      assert_equal [200, ["ok"]], [status, body.dig("data", "targets").map { |item| item["last_outcome"] }]
+      assert_equal 422, call(app, "/v1/watch/leaders/status", query: "x=1").first
       assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil), "/v1/watch/leaders/events").first
     end
   end

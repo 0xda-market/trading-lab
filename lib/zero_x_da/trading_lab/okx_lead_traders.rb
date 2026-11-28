@@ -178,8 +178,13 @@ module ZeroXDA
         opened = optional(row, "openTime", /\A\d{13}\z/)
         quantity = optional_decimal(row, "subPos")
         side = row["posSide"]
-        side = quantity && BigDecimal(quantity).negative? ? "short" : "long" if side == "net"
-        raise Error, "OKX posSide is invalid" unless %w[long short].include?(side)
+        if side == "net"
+          # A net position has no side of its own: the sign of its size says which. A blank or
+          # zero size says nothing, and a side is never guessed.
+          side = quantity.nil? || BigDecimal(quantity).zero? ? nil : (BigDecimal(quantity).negative? ? "short" : "long")
+        else
+          raise Error, "OKX posSide is invalid" unless %w[long short].include?(side)
+        end
         {
           "sub_position_id" => field(row, "subPosId", SUB_POSITION_ID),
           "hidden" => instrument.nil?,

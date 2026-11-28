@@ -58,6 +58,7 @@ module ZeroXDA
             # its ids could pass for new positions. Such a trader is skipped, loudly.
             unless read.fetch("complete")
               @log.call("lead watcher: #{code}: OKX returned a full page (#{OkxLeadTraders::CURRENT_POSITIONS_LIMIT} rows); skipped, the rest cannot be read")
+              @store.record_full_page(code, observed_at)
               next
             end
             events = @store.observe(code, read.fetch("positions"), observed_at, complete: read.fetch("complete"), misses: @misses[code])
@@ -83,6 +84,15 @@ module ZeroXDA
         yield
       rescue *RETRYABLE => error
         @log.call("lead watcher: #{subject}: #{error.message}")
+        remember_failure(subject, error)
+      end
+
+      # The failed attempt is kept as status so a stale trader shows up in the freshness view; if
+      # the store itself is down there is nowhere to keep it and the log line has to do.
+      def remember_failure(code, error)
+        @store.record_failure(code, @clock.call, error.message)
+      rescue *RETRYABLE
+        nil
       end
     end
   end

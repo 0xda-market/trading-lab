@@ -33,6 +33,7 @@ module ZeroXDA
       SIGNAL_MESSAGES_PATH = "/v1/signals/telegram/messages"
       WATCH_EVENTS_PATH = "/v1/watch/leaders/events"
       WATCH_LAG_PATH = "/v1/watch/leaders/lag"
+      WATCH_STATUS_PATH = "/v1/watch/leaders/status"
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
@@ -62,7 +63,7 @@ module ZeroXDA
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
-                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH]].include?(route)
+                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || run_id || job_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
@@ -75,7 +76,7 @@ module ZeroXDA
         return stored_runs(env["QUERY_STRING"].to_s) if route.last == RUNS_PATH
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
-        return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH].include?(route.last)
+        return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH].include?(route.last)
         return leaders(env["QUERY_STRING"].to_s) if route.first == "GET"
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES
@@ -244,10 +245,11 @@ module ZeroXDA
         return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
         pairs = URI.decode_www_form(raw_query)
         query = pairs.to_h
-        allowed = path == WATCH_LAG_PATH ? [] : %w[after limit unique_code kind]
+        allowed = path == WATCH_EVENTS_PATH ? %w[after limit unique_code kind] : []
         raise ArgumentError, "unknown or duplicate query parameter" unless pairs.size == query.size && (query.keys - allowed).empty?
         store = LeadWatchStore.new(@store)
         return reply(200, status: "ok", data: { "lag" => store.lag }) if path == WATCH_LAG_PATH
+        return reply(200, status: "ok", data: { "targets" => store.status }) if path == WATCH_STATUS_PATH
         code = query["unique_code"]
         raise ArgumentError, "unique_code is invalid" unless code.nil? || OkxLeadTraders::UNIQUE_CODE.match?(code)
         events = store.events(after: query.key?("after") ? whole(query["after"], "after") : 0,
