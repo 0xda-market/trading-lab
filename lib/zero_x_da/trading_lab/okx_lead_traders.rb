@@ -56,34 +56,62 @@ module ZeroXDA
         raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
         raise ArgumentError, "max_pages must be 1..#{MAX_POSITION_PAGES}" unless max_pages.is_a?(Integer) && (1..MAX_POSITION_PAGES).cover?(max_pages)
         rows = []
+        seen_ids = {}
+        excluded_without_close_time = 0
         after = nil
         pages_fetched = 0
-        exhausted = false
+        pagination = "page_limit_reached"
+        previous_page = nil
         max_pages.times do
           query = { "instType" => "SWAP", "uniqueCode" => unique_code.to_s, "limit" => "100" }
           query["after"] = after if after
           data = @okx.data(POSITIONS_PATH, query, retry_transient: true)
-          page = data.map { |row| position(row, unique_code.to_s) }
-          rows.concat(page)
+          # Page length and cursor must use all API rows, including positions whose
+          # final close time is not yet reported (even when a close price exists).
+          ids = data.map do |row|
+            raise Error, "OKX position belongs to another trader" unless row["uniqueCode"] == unique_code.to_s
+            field(row, "subPosId", SUB_POSITION_ID)
+          end
+          page = data.sort_by { |row| row["subPosId"] }
           pages_fetched += 1
-          if page.size < 100
-            exhausted = true
+          # Some responses repeat the entire previous page despite a cursor. Keep the
+          # already validated sample, explicitly disclose stalled coverage; conflicting
+          # or partially overlapping pages still fail closed.
+          if previous_page && !page.empty? && page == previous_page
+            pagination = "pagination_stalled"
             break
           end
-          after = page.map { |row| row["sub_position_id"] }.min_by(&:to_i)
+          data.zip(ids).each do |row, id|
+            raise Error, "OKX returned duplicate positions" if seen_ids.key?(id)
+            seen_ids[id] = true
+            if row["closeTime"] == ""
+              field(row, "openTime", /\A\d{13}\z/)
+              excluded_without_close_time += 1
+            else
+              rows << position(row, unique_code.to_s)
+            end
+          end
+          if data.size < 100
+            pagination = "exhausted"
+            break
+          end
+          previous_page = page
+          after = ids.min_by(&:to_i)
         end
-        unique = rows.uniq { |row| row["sub_position_id"] }
-        raise Error, "OKX returned duplicate positions" unless unique.size == rows.size
         positions = rows.sort_by { |row| [row["opened_at_ms"], row["sub_position_id"].to_i] }
         { "positions" => positions, "coverage" => {
           "source" => "okx_public_closed_swap_positions", "source_window" => "last_3_months",
           "pages_fetched" => pages_fetched, "page_limit" => max_pages, "page_size" => 100,
-          "pagination" => exhausted ? "exhausted" : "page_limit_reached",
+          "pagination" => pagination,
           "total_history_known" => false,
-          "retrieved" => positions.size,
+          "retrieved" => positions.size, "unique_history_rows" => seen_ids.size,
+          "excluded_without_close_time" => excluded_without_close_time,
           "retrieved_period" => { "from" => positions.map { |row| row["opened_at"] }.min,
                                   "to" => positions.map { |row| row["closed_at"] }.max }
         } }
+      rescue Error => error
+        error.stage ||= "position_history"
+        raise
       end
 
       private

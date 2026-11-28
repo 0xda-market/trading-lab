@@ -185,6 +185,26 @@ class CopyReplayHTTPTest < Minitest::Test
     assert_equal 1, @requests.size
   end
 
+  def test_failed_copy_job_logs_sanitized_diagnostic_without_exposing_it_to_clients
+    logger = StringIO.new
+    jobs = ZeroXDA::TradingLab::CopyReplayJobs.new(workers: 1, pending: 0, logger: logger)
+    job = jobs.submit("a" * 64, "test") do
+      { "error" => "upstream_data_error", "diagnostic" => { "stage" => "position_history", "reason" => "invalid_closeTime" } }
+    end
+    result = Timeout.timeout(2) do
+      loop do
+        state = jobs.get("a" * 64, job.fetch("job_id"))
+        break state if state["state"] == "failed"
+        sleep 0.005
+      end
+    end
+    assert_equal "upstream_data_error", result["error"]
+    refute result.key?("diagnostic")
+    event = JSON.parse(logger.string)
+    assert_equal job.fetch("job_id"), event["correlation_id"]
+    assert_equal({ "stage" => "position_history", "reason" => "invalid_closeTime" }, event["diagnostic"])
+  end
+
   def test_copy_job_capacity_and_deduplication
     jobs = ZeroXDA::TradingLab::CopyReplayJobs.new(workers: 1, pending: 0, logger: nil)
     gate = Queue.new

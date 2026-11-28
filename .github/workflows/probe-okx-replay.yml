@@ -1,0 +1,92 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+name: Probe public OKX copy replay
+on:
+  pull_request:
+    paths:
+      - .github/workflows/probe-okx-replay.yml
+  workflow_dispatch:
+    inputs:
+      nickname:
+        description: Public OKX lead-trader nickname
+        default: Fixed-Explorer-Auto
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      PROBE_NICKNAME: ${{ inputs.nickname || 'Fixed-Explorer-Auto' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3.11'
+      - name: Read-only public data probe
+        run: |
+          ruby -Ilib <<'RUBY'
+          require "json"
+          require "timeout"
+          require "zero_x_da/trading_lab/okx_lead_traders"
+          require "zero_x_da/trading_lab/copy_replay"
+          require "zero_x_da/trading_lab/copy_quotes"
+          lab = ZeroXDA::TradingLab
+          begin
+            Timeout.timeout(150) do
+              upstream = lab::OkxPublic.default_transport
+              shape = lambda do |value|
+                case value
+                when nil then "missing"
+                when "" then "empty"
+                when "0" then "zero"
+                when /\A\d{13}\z/ then "milliseconds"
+                when /\A\d{10}\z/ then "seconds"
+                when String then "other_string"
+                else "non_string"
+                end
+              end
+              transport = lambda do |uri|
+                response = upstream.call(uri)
+                if uri.path == lab::OkxLeadTraders::POSITIONS_PATH && response.first == 200
+                  document = JSON.parse(response.last)
+                  rows = document["data"]
+                  if rows.is_a?(Array)
+                    invalid = rows.select { |row| row.is_a?(Hash) && shape.call(row["closeTime"]) != "milliseconds" }
+                    patterns = invalid.group_by do |row|
+                      price = row["closeAvgPx"]
+                      [shape.call(row["closeTime"]), price.nil? ? "missing" : price == "" ? "empty" : price == "0" ? "zero" : "present"]
+                    end
+                    puts JSON.generate(stage: "raw_history_shape", total: rows.size, invalid_close_time: invalid.size,
+                                       patterns: patterns.map { |(time, price), group| { close_time: time, close_price: price, count: group.size } })
+                  end
+                end
+                response
+              end
+              leaders = lab::OkxLeadTraders.new(transport: transport)
+              trader = leaders.ranks("sort" => "pnl_ratio", "limit" => "20").fetch("traders").find { |row| row["nickname"] == ENV.fetch("PROBE_NICKNAME") }
+              unless trader
+                puts JSON.generate(status: "nickname_not_in_top_20")
+                next
+              end
+              history = leaders.position_history(trader.fetch("unique_code"))
+              coverage = history.fetch("coverage")
+              puts JSON.generate(stage: "position_history", retrieved: coverage["retrieved"], excluded_without_close_time: coverage["excluded_without_close_time"], pagination: coverage["pagination"])
+              replay = lab::CopyReplay.new("max_positions" => "5")
+              positions = replay.select(history.fetch("positions"))
+              quotes = lab::CopyQuotes.new.call(positions, replay.delay_ms)
+              result = replay.call(positions, quotes)
+              puts JSON.generate(status: "simulated", selected: positions.size, copied: result["copied"], rejected: result["rejected"])
+            end
+          rescue lab::OkxPublic::Error => error
+            puts JSON.generate(status: "upstream_error", diagnostic: error.diagnostic)
+          rescue Timeout::Error
+            puts JSON.generate(status: "deadline")
+          rescue StandardError => error
+            puts JSON.generate(status: "probe_failed", exception_type: error.class.name)
+          end
+          RUBY

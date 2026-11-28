@@ -41,7 +41,7 @@ module ZeroXDA
         windows = targets.transform_values { |list| fill_windows(list.uniq.sort) }
         requests = windows.values.sum(&:size)
         over_budget! if requests > @max_requests
-        minutes = windows.to_h { |instrument, list| [instrument, fetch(instrument, FILL_BAR, list)] }
+        minutes = windows.to_h { |instrument, list| [instrument, fetch(instrument, FILL_BAR, list, "fill_quotes")] }
 
         quotes = {}
         wanted.each do |index, instrument, (entry_target, exit_target)|
@@ -55,7 +55,7 @@ module ZeroXDA
         bar, spans, path_requests = path_plan(quotes, @max_requests - requests)
         if bar
           width = OkxCandles::BARS.fetch(bar)
-          bars = spans.to_h { |instrument, list| [instrument, fetch(instrument, bar, list)] }
+          bars = spans.to_h { |instrument, list| [instrument, fetch(instrument, bar, list, "mark_quotes")] }
           quotes.each_value { |quote| quote["path"] = path(bars[quote["instrument"]], quote, width) }
         end
         { "mark_bar" => bar, "requests" => requests + path_requests, "quotes" => quotes }
@@ -80,13 +80,16 @@ module ZeroXDA
         end
       end
 
-      def fetch(instrument, bar, spans)
+      def fetch(instrument, bar, spans, stage)
         spans.each_with_object({}) do |(from_ms, to_ms), bars|
           @candles.range(instrument, bar, from_ms, to_ms).each { |row| bars[row["start_ms"]] = row }
         rescue OkxPublic::UnknownInstrument
           # Delisted since the leader traded it: its copies are reported as unquoted.
           break bars
         end
+      rescue OkxPublic::Error => error
+        error.stage ||= stage
+        raise
       end
 
       def first_bar(bars, target)
