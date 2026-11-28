@@ -150,6 +150,52 @@ class CopyReplayHTTPTest < Minitest::Test
     assert_equal calls, @candles.calls.size, "a finished copy replay is cached"
   end
 
+  def test_async_copy_job_is_authorized_and_returns_the_same_replay
+    owner = "a" * 64
+    body = JSON.generate(unique_code: "9A8534AB09862774", options: { fee_bps: "0", pricing: "leader" })
+    endpoint = "/v1/paper/copy-replay-jobs"
+    request = lambda do |method, path, who, token|
+      status, _, output = @app.call("REQUEST_METHOD" => method, "PATH_INFO" => path,
+                                    "HTTP_AUTHORIZATION" => "Bearer #{token}", "HTTP_X_TRADING_REPLAY_OWNER" => who,
+                                    "rack.input" => StringIO.new(body))
+      [status, JSON.parse(output.join)]
+    end
+    assert_equal 401, request.call("POST", endpoint, owner, "bad").first
+    assert_equal 422, request.call("POST", endpoint, "", "test-secret").first
+    status, submitted = request.call("POST", endpoint, owner, "test-secret")
+    assert_equal 202, status
+    id = submitted.fetch("data").fetch("job_id")
+    path = "#{endpoint}/#{id}"
+    assert_equal 401, request.call("GET", path, owner, "bad").first
+    assert_equal 404, request.call("GET", path, "b" * 64, "test-secret").first
+    result = Timeout.timeout(2) do
+      loop do
+        status, payload = request.call("GET", path, owner, "test-secret")
+        assert_equal 200, status
+        job = payload.fetch("data")
+        break job if %w[succeeded failed].include?(job.fetch("state"))
+        sleep 0.005
+      end
+    end
+    assert_equal "succeeded", result.fetch("state")
+    assert_equal 1, result.dig("data", "copied")
+    assert_equal 1, @requests.size
+  end
+
+  def test_copy_job_capacity_and_deduplication
+    jobs = ZeroXDA::TradingLab::CopyReplayJobs.new(workers: 1, pending: 0, logger: nil)
+    gate = Queue.new
+    owner = "a" * 64
+    first = jobs.submit(owner, "same") { gate.pop; { "data" => { "copied" => 1 } } }
+    assert_equal first["job_id"], jobs.submit(owner, "same") { flunk("duplicate") }["job_id"]
+    assert_raises(ZeroXDA::TradingLab::CopyReplayJobs::Busy) { jobs.submit(owner, "other") { {} } }
+    assert_nil jobs.get("b" * 64, first["job_id"])
+    gate << true
+    Timeout.timeout(2) do
+      sleep 0.005 until jobs.get(owner, first["job_id"])["state"] == "succeeded"
+    end
+  end
+
   def test_rejects_bad_requests_before_okx
     assert_equal 401, post("{}", token: "wrong").first
     assert_equal 422, post(JSON.generate(unique_code: "../x")).first
