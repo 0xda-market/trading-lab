@@ -64,13 +64,11 @@ jobs:
           bundle exec ruby bin/trading-lab migrate
           bundle exec ruby bin/trading-lab migrate | grep -Fx "research store is up to date"
 
-  # Automatic development delivery (aiaiaiai-org/infra docs/automatic-delivery.md).
-  # Runs only for a master push whose tests passed above. Infra verifies both
-  # attestations against this workflow, branch and commit before deploying
-  # market-trading-lab-development; this repository holds no infra credential.
+  # Legacy development publication is manual only. Production follows successful
+  # master push CI through deploy-production.yml.
   publish-development:
     needs: ruby
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
