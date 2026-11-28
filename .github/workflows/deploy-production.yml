@@ -4,11 +4,16 @@
 # Publishes a production release image for market-trading-lab and its collectors without
 # any infra credential. Trading Lab is part of production Market: its token and database
 # URL come from Core's envelope (infra runtime.secretsFrom), so this publishes no secrets.
-# Activation stays a separate, manual step: an infra operator runs aiaiaiai-org/infra
-# "Deploy workload" with the image digest this run prints.
+# Publication follows verified master CI. Activation remains owned by infra; until its
+# automatic contract is enabled an operator can deploy the printed immutable digest.
 name: Publish Trading Lab production release
+run-name: Publish Trading Lab production ${{ github.event.workflow_run.head_sha || github.sha }}
 
 on:
+  workflow_run:
+    workflows: [Full CI]
+    types: [completed]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +26,13 @@ concurrency:
 
 jobs:
   publish:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'master' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -33,21 +45,25 @@ jobs:
       attestations: write
     env:
       IMAGE: ghcr.io/0xda-market/trading-lab
+      RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - name: Gate on exact master Full CI
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$GITHUB_REF" = refs/heads/master || { echo "::error::Only master can be released." >&2; exit 1; }
-          runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$GITHUB_SHA&per_page=100")"
-          jq -e --arg sha "$GITHUB_SHA" '
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          current="$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)"
+          test "$current" = "$RELEASE_SHA" || { echo "::error::Master moved; publish its latest verified head instead." >&2; exit 1; }
+          runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$RELEASE_SHA&per_page=100")"
+          jq -e --arg sha "$RELEASE_SHA" '
             [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "master"
-              and .status == "completed" and .conclusion == "success")] | length > 0
+              and .event == "push" and .status == "completed" and .conclusion == "success")] | length > 0
           ' <<< "$runs" >/dev/null || { echo "::error::Successful master push Full CI required for this SHA." >&2; exit 1; }
 
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Authenticate to GHCR
@@ -64,7 +80,7 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE }}:production-${{ github.sha }}
+          tags: ${{ env.IMAGE }}:production-${{ env.RELEASE_SHA }}
 
       - name: Attest the release image
         uses: actions/attest-build-provenance@v2
