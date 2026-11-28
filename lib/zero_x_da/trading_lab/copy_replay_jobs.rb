@@ -86,7 +86,8 @@ module ZeroXDA
           begin
             result = Timeout.timeout(@deadline, Deadline) { job[:work].call }
             state = result.key?("error") ? "failed" : "succeeded"
-            log(job[:id], result["error"]) if state == "failed"
+            diagnostic = result.delete("diagnostic")
+            log(job[:id], result["error"], diagnostic) if state == "failed"
           rescue Deadline
             result = { "error" => "replay_deadline_exceeded" }
             state = "failed"
@@ -106,8 +107,10 @@ module ZeroXDA
         end
       end
 
-      def log(id, kind)
-        @logger&.puts(JSON.generate(error_id: "market.trading.copy_job.failed", correlation_id: id, failure_kind: kind))
+      def log(id, kind, diagnostic = nil)
+        event = { error_id: "market.trading.copy_job.failed", correlation_id: id, failure_kind: kind }
+        event[:diagnostic] = diagnostic if diagnostic
+        @logger&.puts(JSON.generate(event))
       rescue StandardError
         nil
       end
