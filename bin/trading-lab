@@ -115,6 +115,30 @@ def collect_telegram(argv)
   collector.run(once: options[:once] == true)
 end
 
+# Read-only and long-running: watches the open positions of public OKX lead traders and records
+# openings and closes with the lag at which the lab saw them. It needs no key, copies nothing and
+# places no order.
+def watch_leaders(argv)
+  require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
+  lab = ZeroXDA::TradingLab
+  options = { leaders: ENV.fetch("TRADING_LAB_WATCH_LEADERS", "").split(",").map(&:strip).reject(&:empty?), interval_seconds: 60 }
+  parser = OptionParser.new do |p|
+    p.banner = "Usage: trading-lab watch-leaders --leader CODE [options]"
+    p.on("--leader CODE", "OKX lead trader unique code; repeatable, at most #{lab::LeadWatcher::MAX_LEADERS}") { |value| options[:leaders] << value }
+    p.on("--interval-seconds INTEGER", Integer, "pause between cycles (default 60, minimum #{lab::LeadWatcher::MIN_INTERVAL_SECONDS})") { |value| options[:interval_seconds] = value }
+    p.on("--once", "run one cycle and exit") { options[:once] = true }
+  end
+  parser.parse!(argv)
+  raise ArgumentError, "unexpected arguments" unless argv.empty?
+  store = lab::ResearchStore.from_env
+  raise ArgumentError, "#{lab::ResearchStore::URL_VARIABLE} is not set" unless store
+  store.migrate!
+  stopping = false
+  %w[INT TERM].each { |signal| trap(signal) { stopping = true } }
+  lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), interval_seconds: options[:interval_seconds],
+                       stop: -> { stopping }).run(once: options[:once] == true)
+end
+
 command = ARGV.shift
 begin
   case command
@@ -123,7 +147,8 @@ begin
   when "migrate" then migrate(ARGV)
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
-  else raise ArgumentError, "expected replay PATH, okx-leaders, migrate, collect-okx or collect-telegram"
+  when "watch-leaders" then watch_leaders(ARGV)
+  else raise ArgumentError, "expected replay PATH, okx-leaders, migrate, collect-okx, collect-telegram or watch-leaders"
   end
 rescue ArgumentError, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT => error
   warn "#{command || 'trading-lab'} error: #{error.message}"

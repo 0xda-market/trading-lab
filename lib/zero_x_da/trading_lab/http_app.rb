@@ -13,6 +13,7 @@ require_relative "copy_replay_jobs"
 require_relative "research_store"
 require_relative "market_tick_store"
 require_relative "telegram_signal_store"
+require_relative "lead_watch_store"
 require_relative "deploy_environment"
 
 module ZeroXDA
@@ -30,6 +31,9 @@ module ZeroXDA
       MARKET_SESSIONS_PATH = "/v1/market/sessions"
       SIGNAL_RATINGS_PATH = "/v1/signals/telegram/ratings"
       SIGNAL_MESSAGES_PATH = "/v1/signals/telegram/messages"
+      WATCH_EVENTS_PATH = "/v1/watch/leaders/events"
+      WATCH_LAG_PATH = "/v1/watch/leaders/lag"
+      WATCH_STATUS_PATH = "/v1/watch/leaders/status"
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
@@ -58,7 +62,8 @@ module ZeroXDA
         run_id = route.first == "GET" && RUN_PATH.match(route.last)&.captures&.first
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
-                 ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH]].include?(route)
+                 ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
+                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || run_id || job_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
@@ -71,6 +76,7 @@ module ZeroXDA
         return stored_runs(env["QUERY_STRING"].to_s) if route.last == RUNS_PATH
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
+        return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH].include?(route.last)
         return leaders(env["QUERY_STRING"].to_s) if route.first == "GET"
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES
@@ -230,6 +236,25 @@ module ZeroXDA
         channel = TelegramPreview.channel(query.fetch("channel") { raise ArgumentError, "channel is required" })
         limit = query.key?("limit") ? whole(query["limit"], "limit") : 20
         reply(200, status: "ok", data: { "messages" => store.messages(channel, limit: limit) })
+      end
+
+      # Read-only view of what the lead position watcher recorded. Events come oldest first and a
+      # consumer keeps the last `id` it handled as `after`; `lag` says how late openings were seen.
+      def watch(path, raw_query)
+        raise ResearchStore::Unavailable, "no store" unless @store
+        return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
+        pairs = URI.decode_www_form(raw_query)
+        query = pairs.to_h
+        allowed = path == WATCH_EVENTS_PATH ? %w[after limit unique_code kind] : []
+        raise ArgumentError, "unknown or duplicate query parameter" unless pairs.size == query.size && (query.keys - allowed).empty?
+        store = LeadWatchStore.new(@store)
+        return reply(200, status: "ok", data: { "lag" => store.lag }) if path == WATCH_LAG_PATH
+        return reply(200, status: "ok", data: { "targets" => store.status }) if path == WATCH_STATUS_PATH
+        code = query["unique_code"]
+        raise ArgumentError, "unique_code is invalid" unless code.nil? || OkxLeadTraders::UNIQUE_CODE.match?(code)
+        events = store.events(after: query.key?("after") ? whole(query["after"], "after") : 0,
+                              limit: query.key?("limit") ? whole(query["limit"], "limit") : 100, unique_code: code, kind: query["kind"])
+        reply(200, status: "ok", data: { "events" => events })
       end
 
       def whole(value, name)
