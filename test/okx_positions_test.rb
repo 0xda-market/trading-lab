@@ -69,6 +69,30 @@ class OkxPositionsTest < Minitest::Test
     assert_raises(Lead::Error) { conflicting.position_history(CODE) }
   end
 
+  def test_empty_close_time_is_excluded_even_with_a_reported_close_price
+    api, = client([[row(1), row(2, closeTime: "", closeAvgPx: "28385.9"), row(3)]])
+    history = api.position_history(CODE)
+    assert_equal %w[1 3], history.fetch("positions").map { |item| item["sub_position_id"] }
+    assert_equal [3, 2, 1, "exhausted"], history.fetch("coverage").values_at("unique_history_rows", "retrieved", "excluded_without_close_time", "pagination")
+    api, = client([[row(1, closeTime: "")]])
+    assert_empty api.position_history(CODE).fetch("positions")
+    bad, = client([[row(1, closeTime: nil)]])
+    assert_raises(Lead::Error) { bad.position_history(CODE) }
+    wrong, = client([[row(1, closeTime: "", uniqueCode: "BBBBBBBBBBBBBBBB")]])
+    assert_raises(Lead::Error) { wrong.position_history(CODE) }
+  end
+
+  def test_open_rows_do_not_shorten_pagination_or_hide_conflicts
+    full = (101..200).map { |id| row(id) }
+    full[0] = row(101, closeTime: "")
+    api, requests = client([full, [row(5)]])
+    history = api.position_history(CODE)
+    assert_equal "101", requests[1]["after"]
+    assert_equal [101, 100, 1], history.fetch("coverage").values_at("unique_history_rows", "retrieved", "excluded_without_close_time")
+    duplicate, = client([full, [row(101)]])
+    assert_raises(Lead::Error) { duplicate.position_history(CODE) }
+  end
+
   def test_validation_diagnostics_are_safe
     api, = client([[row(1, closeTime: "private-value")]])
     error = assert_raises(Lead::Error) { api.position_history(CODE) }
