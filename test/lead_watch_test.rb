@@ -1,0 +1,301 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "json"
+require "stringio"
+require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
+require_relative "../lib/zero_x_da/trading_lab/http_app"
+
+# The client and the planner need no database. The store, the watcher and the HTTP view run
+# against a real PostgreSQL named by TRADING_LAB_TEST_DATABASE_URL (it drops and rebuilds the
+# trading_lab schema, so point it only at a disposable database).
+class LeadWatchTest < Minitest::Test
+  Lab = ZeroXDA::TradingLab
+  Store = Lab::LeadWatchStore
+  CODE = "CEB867A1A00B6682"
+  OTHER = "89CB0185A6F9BB72"
+  URL = ENV["TRADING_LAB_TEST_DATABASE_URL"].to_s
+  T0 = Time.utc(2026, 11, 28, 12, 0, 0)
+
+  # Shape of a real public-current-subpositions row, with overrides.
+  def row(id, code: CODE, **overrides)
+    { "ccy" => "USDT", "instId" => "BTC-USDT-SWAP", "instType" => "SWAP", "lever" => "20", "margin" => "616.639", "markPx" => "59340.1",
+      "mgnMode" => "cross", "openAvgPx" => "61663.9", "openTime" => (T0.to_i * 1000 + id).to_s, "posSide" => "short", "subPos" => "100",
+      "subPosId" => id.to_s, "uniqueCode" => code, "upl" => "2323.8", "uplRatio" => "3.76849339727134" }.merge(overrides.transform_keys(&:to_s))
+  end
+
+  # What OKX serves for a position whose details the trader keeps private.
+  def hidden_row(id, code: CODE)
+    row(id, code: code, instId: "", markPx: "", openAvgPx: "", openTime: "", subPos: "")
+  end
+
+  def client(data, code: "0", message: "")
+    requests = []
+    transport = lambda do |uri|
+      requests << URI.decode_www_form(uri.query).to_h
+      [200, JSON.generate("code" => code, "msg" => message, "data" => data)]
+    end
+    [Lab::OkxLeadTraders.new(transport: transport, clock: -> { 0.0 }, sleeper: ->(_) {}, throttle: { lock: Mutex.new, last_request_at: nil }), requests]
+  end
+
+  def position(id, **overrides)
+    { "sub_position_id" => id.to_s, "hidden" => false, "instrument" => "BTC-USDT-SWAP", "side" => "long", "leverage" => "20.0",
+      "open_price" => "100.0", "size" => "1.0", "margin" => "5.0", "mark_price" => "101.0", "unrealized_pnl" => "1.0",
+      "opened_at_ms" => (T0.to_i * 1000) + id, "opened_at" => (T0 + (id / 1000.0)).iso8601(3) }.merge(overrides.transform_keys(&:to_s))
+  end
+
+  # --- OKX client -----------------------------------------------------------------------
+
+  def test_reads_open_positions_oldest_first_with_exact_decimals
+    api, requests = client([row(2), row(1, posSide: "net", subPos: "-3", lever: "3E+1")])
+    read = api.current_positions(CODE)
+    assert_equal({ "instType" => "SWAP", "uniqueCode" => CODE, "limit" => "100" }, requests.first)
+    assert_equal true, read["complete"]
+    assert_equal %w[1 2], read["positions"].map { |item| item["sub_position_id"] }
+    first, second = read["positions"]
+    assert_equal ["short", "30.0", "3.0", "61663.9", "59340.1", false], first.values_at("side", "leverage", "size", "open_price", "mark_price", "hidden")
+    assert_equal ["BTC-USDT-SWAP", "short", "616.639", "2323.8"], second.values_at("instrument", "side", "margin", "unrealized_pnl")
+    assert_equal "2026-11-28T12:00:00.001Z", first["opened_at"]
+  end
+
+  def test_keeps_rows_whose_details_okx_hides
+    api, = client([hidden_row(7)])
+    hidden = api.current_positions(CODE)["positions"].first
+    assert_equal true, hidden["hidden"]
+    assert_equal ["7", "short", "20.0", nil, nil, nil, nil], hidden.values_at("sub_position_id", "side", "leverage", "instrument", "open_price", "opened_at_ms", "size")
+  end
+
+  def test_a_full_page_is_not_complete
+    api, = client((1..100).map { |id| row(id) })
+    assert_equal false, api.current_positions(CODE)["complete"]
+    assert_equal 100, api.current_positions(CODE)["positions"].size
+  end
+
+  def test_rejects_untrusted_rows_and_arguments
+    assert_raises(Lab::OkxLeadTraders::Error) { client([row(1, code: OTHER)]).first.current_positions(CODE) }
+    assert_raises(Lab::OkxLeadTraders::Error) { client([row(1), row(1)]).first.current_positions(CODE) }
+    assert_raises(Lab::OkxLeadTraders::Error) { client([row(1, instId: "btc usdt")]).first.current_positions(CODE) }
+    assert_raises(Lab::OkxLeadTraders::Error) { client([row(1, posSide: "flat")]).first.current_positions(CODE) }
+    assert_raises(Lab::OkxLeadTraders::Error) { client([row(1, openAvgPx: "abc")]).first.current_positions(CODE) }
+    assert_raises(Lab::OkxLeadTraders::Error) { client([row(1, subPosId: "x")]).first.current_positions(CODE) }
+    assert_raises(ArgumentError) { client([]).first.current_positions("../x") }
+    error = assert_raises(Lab::OkxLeadTraders::Error) { client([], code: "59269", message: "This futures lead trader doesn't exist").first.current_positions(CODE) }
+    assert_match(/59269/, error.message)
+  end
+
+  # --- planner --------------------------------------------------------------------------
+
+  def plan(positions, open: [], ever: nil, first: false, complete: true, misses: {}, confirm: 2)
+    Store.plan(positions: positions, open_ids: open, ever_ids: ever || open, first_sight: first, complete: complete, misses: misses, confirm: confirm)
+  end
+
+  def test_the_first_read_of_a_trader_is_a_baseline_not_an_opening
+    events, = plan([position(1), position(2)], first: true)
+    assert_equal %w[baseline baseline], events.map(&:first)
+  end
+
+  def test_a_new_id_after_the_baseline_is_an_opening_and_a_known_one_is_silent
+    events, = plan([position(1), position(2)], open: %w[1])
+    assert_equal [["opened", "2"]], events.map { |kind, item| [kind, item["sub_position_id"]] }
+  end
+
+  def test_a_position_must_stay_missing_before_it_counts_as_closed
+    events, misses = plan([], open: %w[1])
+    assert_empty events
+    assert_equal({ "1" => 1 }, misses)
+    events, misses = plan([], open: %w[1], misses: misses)
+    assert_equal [["closed", "1"]], events.map { |kind, item| [kind, item["sub_position_id"]] }
+    assert_empty misses
+  end
+
+  def test_a_reappearing_position_resets_its_count_and_a_closed_one_is_seen_not_reopened
+    _, misses = plan([], open: %w[1])
+    events, misses = plan([position(1)], open: %w[1], misses: misses)
+    assert_empty events
+    assert_empty misses
+    events, = plan([position(1)], open: [], ever: %w[1])
+    assert_equal ["seen"], events.map(&:first)
+  end
+
+  def test_an_incomplete_read_never_counts_toward_a_close
+    events, misses = plan([], open: %w[1], complete: false)
+    assert_empty events
+    assert_empty misses
+  end
+
+  # --- store, watcher and HTTP view (real database) -------------------------------------
+
+  def with_database
+    flunk "TRADING_LAB_TEST_DATABASE_URL is required in CI" if URL.empty? && ENV["CI"]
+    skip "set TRADING_LAB_TEST_DATABASE_URL to a disposable database" if URL.empty?
+    @store = Lab::ResearchStore.new(URL)
+    @store.with { |db| db.exec("DROP SCHEMA IF EXISTS trading_lab CASCADE") }
+    @store.migrate!
+    @watch = Store.new(@store)
+    yield
+  end
+
+  def observe(positions, at, code: CODE, complete: true, misses: @misses ||= {})
+    @watch.observe(code, positions, at, complete: complete, misses: misses)
+  end
+
+  def test_records_a_baseline_then_an_opening_with_its_lag_then_a_confirmed_close
+    with_database do
+      baseline = observe([position(1)], T0 + 10)
+      assert_equal %w[baseline], baseline.map { |event| event["kind"] }
+      assert_empty observe([position(1)], T0 + 20)
+
+      opened = observe([position(1), position(2, instrument: "ETH-USDT-SWAP", opened_at: (T0 + 25).iso8601(3), opened_at_ms: (T0 + 25).to_i * 1000)], T0 + 33.5)
+      assert_equal %w[opened], opened.map { |event| event["kind"] }
+      assert_empty observe([position(2)], T0 + 40), "one missing read is not a close"
+      closed = observe([position(2)], T0 + 50)
+      assert_equal %w[closed], closed.map { |event| event["kind"] }
+
+      rows = @watch.events
+      assert_equal %w[baseline opened closed], rows.map { |item| item["kind"] }
+      assert_equal rows.map { |item| Integer(item["id"], 10) }.sort, rows.map { |item| Integer(item["id"], 10) }
+      assert_equal "8.500", rows[1]["detection_lag_seconds"]
+      assert_equal ["1", "BTC-USDT-SWAP", "long", "20", "f"], [rows[2]["sub_position_id"], rows[2]["instrument"], rows[2]["side"], rows[2]["leverage"].sub(/\.0+\z/, ""), rows[2]["hidden"]]
+      assert_nil rows[2]["mark_price"]
+    end
+  end
+
+  def test_a_trader_with_nothing_open_at_first_read_still_gets_openings_afterwards
+    with_database do
+      assert_empty observe([], T0, code: OTHER, misses: {})
+      opened = observe([position(5)], T0 + 60, code: OTHER, misses: {})
+      assert_equal %w[opened], opened.map { |event| event["kind"] }
+    end
+  end
+
+  def test_a_closed_position_that_reappears_is_recorded_as_seen_and_never_alerted_again
+    with_database do
+      observe([position(1)], T0)
+      2.times { |index| observe([], T0 + 10 + index) }
+      assert_equal %w[closed], @watch.events.last(1).map { |item| item["kind"] }
+      again = observe([position(1)], T0 + 30)
+      assert_equal %w[seen], again.map { |event| event["kind"] }
+      assert_equal %w[baseline closed seen], @watch.events.map { |item| item["kind"] }
+    end
+  end
+
+  def test_hidden_rows_are_recorded_without_inventing_details
+    with_database do
+      observe([], T0)
+      hidden = position(9, "hidden" => true, "instrument" => nil, "open_price" => nil, "size" => nil, "opened_at" => nil, "opened_at_ms" => nil)
+      event = observe([hidden], T0 + 5).first
+      assert_equal "opened", event["kind"]
+      stored = @watch.events.last
+      assert_equal "t", stored["hidden"]
+      assert_nil stored["instrument"]
+      assert_nil stored["detection_lag_seconds"]
+      lag = @watch.lag.find { |item| item["unique_code"].nil? }
+      assert_equal %w[0 1], [lag["measured"], lag["unmeasured"]]
+    end
+  end
+
+  def test_events_are_a_cursor_and_the_lag_summary_is_exact
+    with_database do
+      observe([], T0)
+      observe([position(1, opened_at: (T0 + 100).iso8601(3)), position(2, opened_at: (T0 + 200).iso8601(3)), position(3, opened_at: (T0 + 300).iso8601(3))],
+              T0 + 320)
+      rows = @watch.events(kind: "opened")
+      assert_equal %w[220.000 120.000 20.000], rows.map { |item| item["detection_lag_seconds"] }
+      assert_equal rows.first(1), @watch.events(kind: "opened", limit: 1)
+      assert_equal rows.drop(1), @watch.events(kind: "opened", after: Integer(rows.first["id"], 10))
+      assert_equal [], @watch.events(unique_code: OTHER)
+      total = @watch.lag.find { |item| item["unique_code"].nil? }
+      assert_equal ["3", "20.000", "120.000", "200.000", "220.000"], total.values_at("measured", "min_seconds", "median_seconds", "p90_seconds", "max_seconds")
+      assert_raises(ArgumentError) { @watch.events(limit: 0) }
+      assert_raises(ArgumentError) { @watch.events(kind: "bogus") }
+    end
+  end
+
+  class ScriptedOkx
+    attr_reader :calls
+
+    def initialize(script)
+      @script = script
+      @calls = []
+    end
+
+    def current_positions(code)
+      @calls << code
+      step = @script.fetch(code).shift
+      raise step if step.is_a?(Exception)
+      step
+    end
+  end
+
+  def watcher(script, log, clock)
+    Lab::LeadWatcher.new(leaders: script.keys, store: @watch, okx: ScriptedOkx.new(script), interval_seconds: 15,
+                         clock: -> { clock.shift }, sleeper: ->(_) {}, log: ->(line) { log << line })
+  end
+
+  def test_the_watcher_keeps_going_past_a_failing_trader_and_never_mistakes_an_outage_for_a_close
+    with_database do
+      outage = Lab::OkxLeadTraders::Error.new("OKX responded with HTTP 502")
+      ok = ->(*items) { { "positions" => items, "complete" => true } }
+      script = {
+        CODE => [ok.call(position(1)), outage, outage, ok.call(position(1), position(2))],
+        OTHER => [outage, ok.call, ok.call, ok.call(position(3))]
+      }
+      log = []
+      clock = (0..20).map { |step| T0 + step * 60 }
+      lab = watcher(script, log, clock)
+      4.times { lab.cycle }
+      assert_equal 1, @watch.events(unique_code: CODE, kind: "baseline").size
+      assert_equal %w[2], @watch.events(unique_code: CODE, kind: "opened").map { |item| item["sub_position_id"] }
+      assert_empty @watch.events(unique_code: CODE, kind: "closed"), "two failed reads must not close the position"
+      assert_equal %w[3], @watch.events(unique_code: OTHER, kind: "opened").map { |item| item["sub_position_id"] }
+      assert_equal 2, log.count { |line| line.include?("HTTP 502") && line.include?(CODE) }
+      assert(log.any? { |line| line.start_with?("lead watcher: OPENED #{CODE} BTC-USDT-SWAP") })
+    end
+  end
+
+  def test_a_trader_with_a_full_page_is_skipped_and_recorded_as_nothing
+    with_database do
+      full = { "positions" => (1..100).map { |id| position(id) }, "complete" => false }
+      log = []
+      watcher({ CODE => [full, full] }, log, (0..5).map { |step| T0 + step }).tap { |lab| 2.times { lab.cycle } }
+      assert_empty @watch.events
+      assert_equal 2, log.count { |line| line.include?("full page") && line.include?(CODE) }
+    end
+  end
+
+  def test_watcher_arguments_are_checked
+    store = Object.new
+    assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: [], store: store) }
+    assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: [CODE, CODE], store: store) }
+    assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: ["../x"], store: store) }
+    assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: [CODE], store: store, interval_seconds: 5) }
+    assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: Array.new(51) { |index| format("%016X", index + 1) }, store: store) }
+  end
+
+  def call(app, path, query: "", token: "test-secret")
+    status, _, output = app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query,
+                                 "HTTP_AUTHORIZATION" => "Bearer #{token}", "rack.input" => StringIO.new(""))
+    [status, JSON.parse(output.join)]
+  end
+
+  def test_http_view_is_private_validated_and_read_only
+    with_database do
+      observe([], T0)
+      observe([position(1)], T0 + 5)
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      status, body = call(app, "/v1/watch/leaders/events", query: "kind=opened&limit=10")
+      assert_equal 200, status
+      assert_equal %w[1], body.dig("data", "events").map { |item| item["sub_position_id"] }
+      status, body = call(app, "/v1/watch/leaders/lag")
+      assert_equal [200, "1"], [status, body.dig("data", "lag").find { |item| item["unique_code"].nil? }["measured"]]
+      assert_equal 401, call(app, "/v1/watch/leaders/events", token: "wrong").first
+      assert_equal 422, call(app, "/v1/watch/leaders/events", query: "unique_code=../x").first
+      assert_equal 422, call(app, "/v1/watch/leaders/events", query: "limit=0").first
+      assert_equal 422, call(app, "/v1/watch/leaders/events", query: "secret=1").first
+      assert_equal 422, call(app, "/v1/watch/leaders/lag", query: "limit=1").first
+      assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil), "/v1/watch/leaders/events").first
+    end
+  end
+end

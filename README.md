@@ -185,6 +185,34 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab collect
 
 **Not deployed.** A Telegram collector is a future, separately reviewed production workload. After a channel list is chosen, infra may define `market-trading-lab-telegram-collector` with `TRADING_LAB_TELEGRAM_CHANNELS`, taking the database URL from Core's envelope like the market collector. Its host must be allowed to reach `t.me`.
 
+## Lead position watcher (read-only)
+
+`watch-leaders` follows the open positions of public OKX lead traders and records every opening and close, so that a person can be told and then decide for themselves whether to act. It reads the public OKX endpoint [`public-current-subpositions`](https://www.okx.com/docs-v5/en/#order-book-trading-copy-trading-get-lead-trader-current-lead-positions) with no key, copies nothing and places no order.
+
+```sh
+TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab watch-leaders --leader 9A8534AB09862774 --leader 811846999954962957
+```
+
+Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEADERS` (comma-separated unique codes). `--interval-seconds` (default 60, minimum 15) is the pause between cycles; `--once` runs one cycle. The shared throttle keeps OKX's documented 5 requests per 2 seconds per IP, so a cycle over 50 traders takes about 20 seconds before the pause.
+
+**What is recorded** (`lead_position_events`, append-only, migration 004). One row per change, stamped with the lab's own clock as `observed_at` and OKX's open time as `exchange_opened_at`:
+- `baseline`: open at the first read of the trader. The first read is never an alert, so restarting the watcher or adding a trader cannot raise a flood of false openings; a trader with nothing open at that moment is still baselined.
+- `opened`: a sub-position id never seen for this trader after its baseline.
+- `closed`: an id missing from two consecutive complete reads. One failed or odd read records nothing, so an outage is never taken for a close. A close repeats what the position looked like when last seen and carries no close price.
+- `seen`: an id judged closed that reappeared. It is kept as evidence and never alerted.
+
+**What it cannot tell you.**
+- Detection is late by up to one interval plus whatever delay OKX adds before it publishes a position; the lab does not know that delay. Every `opened` row therefore carries `detection_lag_seconds` (observation minus OKX's open time) and `GET /v1/watch/leaders/lag` summarises it, overall and per trader. Measure it on the traders you intend to follow before relying on any alert.
+- OKX serves some positions with their details hidden: a blank instrument, price and open time. Such a row is recorded with `hidden: true` and no details, because its id still tells a new position from a known one. Some traders show every position hidden, which makes an alert useless for deciding anything.
+- A trader with 100 or more open positions fills OKX's page: the rest cannot be read and the page may reorder, so such a trader is skipped with a log line rather than risk false openings.
+- Leverage is shown as the leader's own and is never applied to a simulation.
+
+**Reading it** (private, bearer token, like every other route):
+- `GET /v1/watch/leaders/events?after=<id>&limit=<1..200>&unique_code=&kind=` returns events oldest first. A consumer keeps the last `id` it handled and passes it as `after`.
+- `GET /v1/watch/leaders/lag` returns `measured` and `unmeasured` openings with `min`, `median`, `p90` and `max` lag in seconds.
+
+The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification. A consumer such as the Telegram bot reads `events` and decides who is told.
+
 ## Deployment targets
 
 Trading Lab never calls Telegram and holds no bot token. A bot calls it, and two values on the bot's side decide which Trading Lab that is: `TRADING_LAB_ORIGIN`, the address of one target, and `TRADING_LAB_TOKEN`, equal to that target's `TRADING_LAB_SERVICE_TOKEN`. Each target has its own address and its own token, so a bot can only reach the Trading Lab it was given.

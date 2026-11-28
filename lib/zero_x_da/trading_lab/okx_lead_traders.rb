@@ -18,6 +18,8 @@ module ZeroXDA
       ORIGIN = OkxPublic::ORIGIN
       PATH = "/api/v5/copytrading/public-lead-traders"
       POSITIONS_PATH = "/api/v5/copytrading/public-subpositions-history"
+      CURRENT_POSITIONS_PATH = "/api/v5/copytrading/public-current-subpositions"
+      CURRENT_POSITIONS_LIMIT = 100
       MAX_POSITION_PAGES = 3
       SUB_POSITION_ID = /\A\d{1,24}\z/
       INSTRUMENT = /\A[A-Z0-9]{1,20}-[A-Z0-9]{2,10}-SWAP\z/
@@ -114,6 +116,29 @@ module ZeroXDA
         raise
       end
 
+      # The lead trader's open positions right now (OKX public-current-subpositions), public and
+      # read-only. OKX serves some rows with their details hidden (blank instrument, price and
+      # open time): they are kept, flagged `hidden`, because their sub-position id still tells a
+      # new position from a known one. `complete` is false when the page is full, so a caller
+      # cannot read a position's absence as a close.
+      def current_positions(unique_code)
+        raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
+        query = { "instType" => "SWAP", "uniqueCode" => unique_code.to_s, "limit" => CURRENT_POSITIONS_LIMIT.to_s }
+        rows = @okx.data(CURRENT_POSITIONS_PATH, query, retry_transient: true)
+        seen = {}
+        positions = rows.map do |row|
+          current = current_position(row, unique_code.to_s)
+          raise Error, "OKX returned duplicate positions" if seen.key?(current["sub_position_id"])
+          seen[current["sub_position_id"]] = true
+          current
+        end
+        { "positions" => positions.sort_by { |row| [row["opened_at_ms"] || 0, row["sub_position_id"].to_i] },
+          "complete" => rows.size < CURRENT_POSITIONS_LIMIT }
+      rescue Error => error
+        error.stage ||= "current_positions"
+        raise
+      end
+
       private
 
       def get(path, query)
@@ -145,6 +170,43 @@ module ZeroXDA
           "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3),
           "leader_pnl_ratio" => decimal(row, "pnlRatio")
         }
+      end
+
+      def current_position(row, unique_code)
+        raise Error, "OKX position belongs to another trader" unless row["uniqueCode"] == unique_code
+        instrument = optional(row, "instId", INSTRUMENT)
+        opened = optional(row, "openTime", /\A\d{13}\z/)
+        quantity = optional_decimal(row, "subPos")
+        side = row["posSide"]
+        side = quantity && BigDecimal(quantity).negative? ? "short" : "long" if side == "net"
+        raise Error, "OKX posSide is invalid" unless %w[long short].include?(side)
+        {
+          "sub_position_id" => field(row, "subPosId", SUB_POSITION_ID),
+          "hidden" => instrument.nil?,
+          "instrument" => instrument,
+          "side" => side,
+          "leverage" => optional_decimal(row, "lever"),
+          "open_price" => optional_decimal(row, "openAvgPx"),
+          "size" => quantity && BigDecimal(quantity).abs.to_s("F"),
+          "margin" => optional_decimal(row, "margin"),
+          "mark_price" => optional_decimal(row, "markPx"),
+          "unrealized_pnl" => optional_decimal(row, "upl"),
+          "opened_at_ms" => opened && Integer(opened, 10),
+          "opened_at" => opened && Time.at(Rational(Integer(opened, 10), 1000)).utc.iso8601(3)
+        }
+      end
+
+      # A field OKX may leave blank: nil when blank, a loud error when present but malformed.
+      def optional(hash, name, pattern)
+        value = hash[name]
+        return nil if value.nil? || value == ""
+        raise Error, "OKX #{name} is invalid" unless value.is_a?(String) && pattern.match?(value)
+        value
+      end
+
+      def optional_decimal(hash, name)
+        value = optional(hash, name, /\A-?\d+(?:\.\d+)?(?:[eE][-+]?\d{1,3})?\z/)
+        value && BigDecimal(value).to_s("F")
       end
 
       def query_for(options)
