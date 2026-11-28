@@ -20,7 +20,9 @@ module ZeroXDA
       MAX_LEADERS = 50
       RETRYABLE = [OkxPublic::Error, ResearchStore::Unavailable].freeze
 
-      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60,
+      # `subscribed` returns the traders people subscribed to; they are watched after the
+      # configured `leaders`, up to MAX_LEADERS in all, earliest subscriptions first.
+      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] },
                      clock: -> { Time.now.utc }, sleeper: ->(seconds) { sleep(seconds) }, stop: -> { false }, log: ->(line) { warn(line) })
         @leaders = leaders.map(&:to_s)
         unless (1..MAX_LEADERS).cover?(@leaders.size) && @leaders.uniq.size == @leaders.size && @leaders.all? { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
@@ -28,6 +30,7 @@ module ZeroXDA
         end
         raise ArgumentError, "interval_seconds must be at least #{MIN_INTERVAL_SECONDS}" unless interval_seconds.is_a?(Integer) && interval_seconds >= MIN_INTERVAL_SECONDS
         @store = store
+        @subscribed = subscribed
         @okx = okx
         @interval = interval_seconds
         @clock = clock
@@ -49,7 +52,7 @@ module ZeroXDA
       # One pass over every watched trader. A trader that fails does not stop the others, and
       # a failed read records nothing, so an outage is never taken for a close.
       def cycle
-        @leaders.each do |code|
+        targets.each do |code|
           break if @stop.call
           guarded(code) do
             read = @okx.current_positions(code)
@@ -65,6 +68,20 @@ module ZeroXDA
             report(code, events)
           end
         end
+      end
+
+      # The configured traders, then subscribed ones, within capacity. If subscriptions cannot
+      # be read the configured list still runs.
+      def targets
+        wished = @subscribed.call.map(&:to_s).select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
+        all = (@leaders + wished).uniq
+        if all.size > MAX_LEADERS
+          @log.call("lead watcher: #{all.size - MAX_LEADERS} subscribed traders over capacity (#{MAX_LEADERS}) are not watched")
+        end
+        all.first(MAX_LEADERS)
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: subscriptions unavailable, watching the configured list only: #{error.message}")
+        @leaders
       end
 
       private

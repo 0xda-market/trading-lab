@@ -214,10 +214,16 @@ Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEA
 
 **Single writer.** Events are numbered by a sequence, which is not commit order. With several producers a consumer reading `id > after` could step past a row that has not committed yet, so run exactly one watcher. Parallel producers need serialized publication or an outbox with an acknowledged cursor first. The throttle is also per process: another process on the same IP (the Trading Lab service answering leaderboard requests) is not coordinated with the watcher.
 
-**Before it may notify anyone (not done here).** This is a measurement foundation, not a notification system. A consumer must still:
-- apply an explicit freshness policy to every opening: require a valid `exchange_opened_at`, a `detection_lag_seconds` and a `discovery_gap_seconds` within it, so a position first seen after an outage or a reactivation is not announced as new;
-- treat `disappeared` as unconfirmed until closed history confirms it, and never take `observed_at` for the exchange's close time;
-- wait for `updated`/`revealed` events: a known id is never refreshed today, so a partial reduction, a size change or a position whose details become visible is not recorded.
+### Subscriptions and notifications
+
+A person (through a consumer such as the Telegram bot) can subscribe to a lead trader and be told when that trader opens a position. Trading Lab decides **whether** an opening is worth telling and keeps what was told; the consumer decides how and to whom. Trading Lab still never calls Telegram.
+
+- **Who.** Every call names an opaque owner in `X-Trading-Watch-Owner` (64 hex characters the consumer derives from its own user id, e.g. an HMAC); the lab never learns who it is. `GET /v1/watch/subscriptions` lists the owner's subscriptions with the trader's observation status, `PUT /v1/watch/subscriptions/<unique_code>` with `{"label": "..."}` subscribes or renames, and `DELETE` removes. Subscribing reads the trader once from OKX: a trader OKX answers `59269` for is refused (`422 trader_unobservable`), and the answer reports how many of its open positions OKX hides. An owner may hold 20 subscriptions and at most 50 distinct traders may be subscribed in all (`409 subscription_limit` or `watch_capacity`).
+- **Watched.** The watcher reads its configured list and then every subscribed trader, earliest subscription first, up to 50 in all. A newly subscribed trader starts with a baseline, so subscribing never announces positions that were already open.
+- **Freshness policy.** An opening is queued only if it names its instrument and side, carries OKX's open time, was seen at most 600 seconds after that time and at most 600 seconds after the trader's previous complete read. A hidden position, one first seen after an outage or a clock anomaly is recorded as an event but never announced.
+- **Outbox, not a cursor.** Each eligible opening writes one notification per current subscriber in the same transaction as the opening. `GET /v1/watch/notifications?limit=<1..100>` returns undelivered ones, oldest first, only while the subscription still exists and for 900 seconds after the opening was seen: telling someone later would be the stale alert the policy prevents. The consumer acknowledges each with `POST /v1/watch/notifications/acks` `{"acks": [{"id": 1, "outcome": "sent" | "undeliverable"}]}`; a repeated acknowledgement keeps the first outcome. Delivery is at least once.
+
+**Still not done (trading-lab#28).** A known id is never refreshed, so a partial reduction, a size change or a position whose details become visible is not recorded, and `disappeared` is not confirmed against closed history: only openings are announced. The watcher must still run as a single instance, and the OKX throttle is per process.
 
 The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification.
 

@@ -1,0 +1,244 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "json"
+require "stringio"
+require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
+require_relative "../lib/zero_x_da/trading_lab/http_app"
+
+# The freshness policy needs no database. Subscriptions, the outbox, the watcher's targets and
+# the HTTP view run against a real PostgreSQL named by TRADING_LAB_TEST_DATABASE_URL (it drops
+# and rebuilds the trading_lab schema, so point it only at a disposable database).
+class LeadWatchNotificationsTest < Minitest::Test
+  Lab = ZeroXDA::TradingLab
+  Notes = Lab::LeadWatchNotifications
+  CODE = "CEB867A1A00B6682"
+  OTHER = "89CB0185A6F9BB72"
+  ALICE = "a" * 64
+  BOB = "b" * 64
+  URL = ENV["TRADING_LAB_TEST_DATABASE_URL"].to_s
+  T0 = Time.utc(2026, 11, 28, 12, 0, 0)
+
+  def opened(**overrides)
+    { "kind" => "opened", "hidden" => false, "side" => "long", "instrument" => "BTC-USDT-SWAP", "unique_code" => CODE,
+      "exchange_opened_at" => (T0 - 30).iso8601(3) }.merge(overrides.transform_keys(&:to_s))
+  end
+
+  def eligible(event, observed_at: T0, previous: T0 - 60)
+    Notes.eligible(event, observed_at: observed_at, previous_read_at: previous&.iso8601(6))
+  end
+
+  # --- freshness policy -----------------------------------------------------------------
+
+  def test_only_a_fresh_readable_opening_may_be_announced
+    assert_equal [true, "fresh"], eligible(opened)
+    assert_equal [false, "not_an_opening"], eligible(opened(kind: "baseline"))
+    assert_equal [false, "hidden"], eligible(opened(hidden: true))
+    assert_equal [false, "hidden"], eligible(opened(hidden: "t"))
+    assert_equal [false, "no_side"], eligible(opened(side: nil))
+    assert_equal [false, "no_instrument"], eligible(opened(instrument: nil))
+    assert_equal [false, "no_open_time"], eligible(opened(exchange_opened_at: nil))
+    assert_equal [false, "clock_anomaly"], eligible(opened(exchange_opened_at: (T0 + 5).iso8601(3)))
+    assert_equal [true, "fresh"], eligible(opened(exchange_opened_at: (T0 - Notes::MAX_LAG_SECONDS).iso8601(3)))
+    assert_equal [false, "late"], eligible(opened(exchange_opened_at: (T0 - Notes::MAX_LAG_SECONDS - 1).iso8601(3)))
+    assert_equal [false, "first_read"], eligible(opened, previous: nil)
+    assert_equal [false, "blind_gap"], eligible(opened, previous: T0 - Notes::MAX_GAP_SECONDS - 1)
+  end
+
+  # --- subscriptions, outbox and delivery (real database) -------------------------------
+
+  class FakeOkx
+    attr_reader :calls
+
+    def initialize(answers = {})
+      @answers = answers
+      @calls = []
+    end
+
+    def current_positions(code)
+      @calls << code
+      answer = @answers.fetch(code) { { "positions" => [], "complete" => true } }
+      raise answer if answer.is_a?(Exception)
+      answer
+    end
+  end
+
+  def with_database(okx: FakeOkx.new)
+    flunk "TRADING_LAB_TEST_DATABASE_URL is required in CI" if URL.empty? && ENV["CI"]
+    skip "set TRADING_LAB_TEST_DATABASE_URL to a disposable database" if URL.empty?
+    @store = Lab::ResearchStore.new(URL)
+    @store.with { |db| db.exec("DROP SCHEMA IF EXISTS trading_lab CASCADE") }
+    @store.migrate!
+    @now = T0
+    @okx = okx
+    @notes = Notes.new(@store, okx: okx, clock: -> { @now })
+    @watch = Lab::LeadWatchStore.new(@store)
+    yield
+  end
+
+  def position(id, opened_at: T0 - 20, **overrides)
+    { "sub_position_id" => id.to_s, "hidden" => false, "instrument" => "BTC-USDT-SWAP", "side" => "long", "leverage" => "20.0",
+      "open_price" => "100.0", "size" => "1.0", "margin" => "5.0", "mark_price" => "101.0", "unrealized_pnl" => "1.0",
+      "opened_at_ms" => opened_at && (opened_at.to_f * 1000).to_i, "opened_at" => opened_at&.iso8601(3) }.merge(overrides.transform_keys(&:to_s))
+  end
+
+  def observe(positions, at, code: CODE)
+    (@misses ||= Hash.new { |hash, key| hash[key] = {} })
+    @watch.observe(code, positions, at, complete: true, misses: @misses[code])
+  end
+
+  def test_a_fresh_opening_reaches_its_subscribers_once_and_only_them
+    with_database do
+      assert_equal 0, @notes.subscribe(ALICE, CODE, "Fixed-Explorer-Auto")["hidden_positions"]
+      @notes.subscribe(BOB, OTHER, "Agave")
+      observe([position(1)], T0 - 60)
+      observe([position(1), position(2, opened_at: T0 - 20)], T0)
+      pending = @notes.pending
+      assert_equal [[ALICE, "Fixed-Explorer-Auto", CODE, "2", "long", "BTC-USDT-SWAP"]],
+                   pending.map { |item| item.values_at("owner_ref", "label", "unique_code", "sub_position_id", "side", "instrument") }
+      assert_equal "20.000", pending.first["detection_lag_seconds"]
+      assert_equal 1, @notes.acknowledge([{ "id" => Integer(pending.first["id"], 10), "outcome" => "sent" }])
+      assert_empty @notes.pending
+      assert_equal 0, @notes.acknowledge([{ "id" => Integer(pending.first["id"], 10), "outcome" => "undeliverable" }]), "the first outcome stays"
+    end
+  end
+
+  def test_stale_hidden_and_baseline_positions_are_recorded_but_never_queued
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([position(1)], T0 - 60)
+      observe([position(1), position(2, opened_at: T0 - 3600), position(3, hidden: true, instrument: nil, opened_at: nil)], T0)
+      assert_equal %w[2 3], @watch.events(kind: "opened").map { |item| item["sub_position_id"] }
+      assert_empty @notes.pending
+      @misses = nil
+      observe([position(9)], T0, code: OTHER)
+      assert_empty @notes.pending, "the first read of a newly subscribed trader is a baseline"
+    end
+  end
+
+  def test_an_opening_found_after_a_blind_period_is_not_announced
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([position(1)], T0 - 3600)
+      observe([position(1), position(2, opened_at: T0 - 10)], T0)
+      assert_empty @notes.pending
+    end
+  end
+
+  def test_unsubscribing_or_waiting_past_the_window_stops_delivery
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([position(1)], T0 - 60)
+      observe([position(1), position(2)], T0)
+      assert_equal 1, @notes.pending.size
+      @now = T0 + Notes::DELIVERY_WINDOW_SECONDS + 1
+      assert_empty @notes.pending, "too late to be worth telling"
+      @now = T0
+      assert @notes.unsubscribe(ALICE, CODE)
+      assert_empty @notes.pending
+      refute @notes.unsubscribe(ALICE, CODE)
+    end
+  end
+
+  def test_subscribing_checks_the_trader_the_owner_and_the_limits
+    okx = FakeOkx.new(OTHER => Lab::OkxLeadTraders::Error.new("OKX error 59269: This futures lead trader doesn't exist"),
+                      "1761D578C7A15813" => { "positions" => [position(1, hidden: true)], "complete" => true })
+    with_database(okx: okx) do
+      assert_raises(Notes::Unobservable) { @notes.subscribe(ALICE, OTHER, "Gone") }
+      assert_equal 1, @notes.subscribe(ALICE, "1761D578C7A15813", "Hidden one")["hidden_positions"]
+      assert_raises(ArgumentError) { @notes.subscribe("not-hex", CODE, "x") }
+      assert_raises(ArgumentError) { @notes.subscribe(ALICE, "../x", "x") }
+      assert_raises(ArgumentError) { @notes.subscribe(ALICE, CODE, "") }
+      assert_raises(ArgumentError) { @notes.subscribe(ALICE, CODE, "x" * 65) }
+      @notes.subscribe(ALICE, CODE, "First")
+      @notes.subscribe(ALICE, CODE, "Renamed")
+      assert_equal %w[1761D578C7A15813 CEB867A1A00B6682], @notes.subscriptions(ALICE).map { |item| item["unique_code"] }.sort
+      assert_equal "Renamed", @notes.subscriptions(ALICE).find { |item| item["unique_code"] == CODE }["label"]
+      assert_empty @notes.subscriptions(BOB)
+
+      18.times { |index| @notes.subscribe(ALICE, format("%016X", index + 1), "t#{index}") }
+      limit = assert_raises(Notes::Limit) { @notes.subscribe(ALICE, format("%016X", 99), "one too many") }
+      assert_equal "subscription_limit", limit.message
+      @notes.subscribe(ALICE, CODE, "renaming an existing one is not a new subscription")
+
+      @store.with do |db|
+        30.times { |index| db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions VALUES ($1, $2, 'x', $3)", [BOB, format("%016X", 1000 + index), T0.iso8601]) }
+      end
+      capacity = assert_raises(Notes::Limit) { @notes.subscribe("c" * 64, format("%016X", 5000), "new trader") }
+      assert_equal "watch_capacity", capacity.message
+      @notes.subscribe("c" * 64, CODE, "an already watched trader still fits")
+    end
+  end
+
+  def test_acknowledgements_are_validated
+    with_database do
+      assert_raises(ArgumentError) { @notes.acknowledge([]) }
+      assert_raises(ArgumentError) { @notes.acknowledge([{ "id" => 1, "outcome" => "read" }]) }
+      assert_raises(ArgumentError) { @notes.acknowledge([{ "id" => "1", "outcome" => "sent" }]) }
+      assert_raises(ArgumentError) { @notes.acknowledge([{ "id" => 7, "outcome" => "sent" }]) }
+    end
+  end
+
+  def test_the_watcher_follows_subscribed_traders_after_its_configured_list
+    with_database do
+      @notes.subscribe(ALICE, OTHER, "Agave")
+      seen = []
+      okx = Object.new
+      okx.define_singleton_method(:current_positions) { |code| seen << code; { "positions" => [], "complete" => true } }
+      watcher = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, interval_seconds: 15,
+                                     subscribed: -> { @notes.subscribed_traders }, clock: -> { T0 }, log: ->(_) {})
+      watcher.cycle
+      assert_equal [CODE, OTHER], seen
+      logs = []
+      broken = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, interval_seconds: 15,
+                                    subscribed: -> { raise Lab::ResearchStore::Unavailable, "down" }, clock: -> { T0 }, log: ->(line) { logs << line })
+      assert_equal [CODE], broken.targets
+      assert(logs.any? { |line| line.include?("configured list only") })
+      many = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, interval_seconds: 15,
+                                  subscribed: -> { Array.new(60) { |index| format("%016X", index + 1) } }, clock: -> { T0 }, log: ->(line) { logs << line })
+      assert_equal 50, many.targets.size
+      assert(logs.any? { |line| line.include?("11 subscribed traders over capacity") })
+    end
+  end
+
+  def call(app, method, path, body: "", owner: ALICE, query: "", token: "test-secret")
+    env = { "REQUEST_METHOD" => method, "PATH_INFO" => path, "QUERY_STRING" => query, "HTTP_AUTHORIZATION" => "Bearer #{token}",
+            "rack.input" => StringIO.new(body) }
+    env["HTTP_X_TRADING_WATCH_OWNER"] = owner if owner
+    status, _, output = app.call(env)
+    [status, JSON.parse(output.join)]
+  end
+
+  def test_http_view_for_subscriptions_notifications_and_acknowledgements
+    okx = FakeOkx.new(OTHER => Lab::OkxLeadTraders::Error.new("OKX error 59269: This futures lead trader doesn't exist"))
+    with_database(okx: okx) do
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: okx)
+      status, body = call(app, "PUT", "/v1/watch/subscriptions/#{CODE}", body: JSON.generate(label: "Lead"))
+      assert_equal [200, CODE, 0], [status, body.dig("data", "unique_code"), body.dig("data", "hidden_positions")]
+      assert_equal [CODE], call(app, "GET", "/v1/watch/subscriptions").last.dig("data", "subscriptions").map { |item| item["unique_code"] }
+      assert_equal [], call(app, "GET", "/v1/watch/subscriptions", owner: BOB).last.dig("data", "subscriptions")
+      assert_equal [422, "trader_unobservable"], call(app, "PUT", "/v1/watch/subscriptions/#{OTHER}", body: JSON.generate(label: "x")).then { |s, b| [s, b["error"]] }
+      assert_equal 422, call(app, "PUT", "/v1/watch/subscriptions/#{CODE}", body: JSON.generate(label: "x", extra: 1)).first
+      assert_equal 422, call(app, "GET", "/v1/watch/subscriptions", owner: nil).first
+      assert_equal 401, call(app, "GET", "/v1/watch/subscriptions", token: "wrong").first
+      assert_equal 404, call(app, "PATCH", "/v1/watch/subscriptions/#{CODE}").first
+
+      now = Time.now.utc
+      @watch.observe(CODE, [position(1)], now - 60, complete: true, misses: {})
+      @watch.observe(CODE, [position(1), position(2, opened_at: now - 20)], now, complete: true, misses: {})
+      status, body = call(app, "GET", "/v1/watch/notifications", owner: nil, query: "limit=10")
+      notes = body.dig("data", "notifications")
+      assert_equal [200, ["2"]], [status, notes.map { |item| item["sub_position_id"] }]
+      ack = JSON.generate(acks: [{ id: Integer(notes.first["id"], 10), outcome: "sent" }])
+      assert_equal [200, 1], call(app, "POST", "/v1/watch/notifications/acks", body: ack, owner: nil).then { |s, b| [s, b.dig("data", "recorded")] }
+      assert_equal [], call(app, "GET", "/v1/watch/notifications", owner: nil).last.dig("data", "notifications")
+      assert_equal 422, call(app, "POST", "/v1/watch/notifications/acks", body: JSON.generate(acks: [{ id: 999, outcome: "sent" }]), owner: nil).first
+      assert_equal 422, call(app, "GET", "/v1/watch/notifications", owner: nil, query: "limit=0").first
+
+      assert_equal [200, true], call(app, "DELETE", "/v1/watch/subscriptions/#{CODE}").then { |s, b| [s, b.dig("data", "removed")] }
+      assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil, leaders: okx), "GET", "/v1/watch/subscriptions").first
+    end
+  end
+end

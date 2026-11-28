@@ -14,6 +14,7 @@ require_relative "research_store"
 require_relative "market_tick_store"
 require_relative "telegram_signal_store"
 require_relative "lead_watch_store"
+require_relative "lead_watch_notifications"
 require_relative "deploy_environment"
 
 module ZeroXDA
@@ -34,6 +35,10 @@ module ZeroXDA
       WATCH_EVENTS_PATH = "/v1/watch/leaders/events"
       WATCH_LAG_PATH = "/v1/watch/leaders/lag"
       WATCH_STATUS_PATH = "/v1/watch/leaders/status"
+      WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
+      WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
+      WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
+      WATCH_ACKS_PATH = "/v1/watch/notifications/acks"
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
@@ -61,10 +66,12 @@ module ZeroXDA
         route = [env["REQUEST_METHOD"], env["PATH_INFO"]]
         run_id = route.first == "GET" && RUN_PATH.match(route.last)&.captures&.first
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
+        subscription = %w[PUT DELETE].include?(route.first) && WATCH_SUBSCRIPTION_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
-                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || run_id || job_id
+                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
+                 ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH]].include?(route)
+        return reply(404, error: "not_found") unless known || run_id || job_id || subscription
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
@@ -77,11 +84,14 @@ module ZeroXDA
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
         return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH].include?(route.last)
+        return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
+        return watch_notifications(env["QUERY_STRING"].to_s) if route.last == WATCH_NOTIFICATIONS_PATH
         return leaders(env["QUERY_STRING"].to_s) if route.first == "GET"
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES
         document = JSON.parse(raw)
         return submit_copy_job(document, env["HTTP_X_TRADING_REPLAY_OWNER"]) if route.last == COPY_JOBS_PATH
+        return watch_acknowledge(document) if route.last == WATCH_ACKS_PATH
         return copy_replay(document) if route.last == COPY_PATH
         return reply(422, error: "invalid_request") unless document.is_a?(Hash) && document.key?("events") && (document.keys - %w[events options experiment]).empty?
         experiment = experiment(document)
@@ -92,6 +102,10 @@ module ZeroXDA
         reply(200, { status: "ok", data: result }.merge(run))
       rescue CopyReplayJobs::Busy
         reply(503, error: "copy_jobs_busy")
+      rescue LeadWatchNotifications::Limit => error
+        reply(409, error: error.message)
+      rescue LeadWatchNotifications::Unobservable
+        reply(422, error: "trader_unobservable")
       rescue ResearchStore::Unavailable
         reply(503, error: "store_unavailable")
       rescue JSON::ParserError
@@ -255,6 +269,47 @@ module ZeroXDA
         events = store.events(after: query.key?("after") ? whole(query["after"], "after") : 0,
                               limit: query.key?("limit") ? whole(query["limit"], "limit") : 100, unique_code: code, kind: query["kind"])
         reply(200, status: "ok", data: { "events" => events })
+      end
+
+      # One owner's subscriptions. The owner is an opaque reference (X-Trading-Watch-Owner, 64 hex)
+      # the caller derives from its own user id; the lab never sees who it is.
+      def watch_subscriptions(env, code)
+        notifications = watch_notifications_store
+        owner = env["HTTP_X_TRADING_WATCH_OWNER"]
+        case env["REQUEST_METHOD"]
+        when "GET"
+          raise ArgumentError, "no query parameters are accepted" unless env["QUERY_STRING"].to_s.empty?
+          reply(200, status: "ok", data: { "subscriptions" => notifications.subscriptions(owner) })
+        when "PUT"
+          raw = env.fetch("rack.input").read(MAX_QUERY_BYTES + 1)
+          return reply(413, error: "payload_too_large") if raw.bytesize > MAX_QUERY_BYTES
+          document = JSON.parse(raw)
+          raise ArgumentError, "body must be {\"label\": ...}" unless document.is_a?(Hash) && document.keys == ["label"]
+          reply(200, status: "ok", data: notifications.subscribe(owner, code, document["label"]))
+        else
+          reply(200, status: "ok", data: { "removed" => notifications.unsubscribe(owner, code) })
+        end
+      end
+
+      # Openings that passed the freshness policy and are not yet acknowledged, for a consumer
+      # that delivers them. Oldest first; each must be acknowledged once handled.
+      def watch_notifications(raw_query)
+        return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
+        pairs = URI.decode_www_form(raw_query)
+        query = pairs.to_h
+        raise ArgumentError, "unknown or duplicate query parameter" unless pairs.size == query.size && (query.keys - %w[limit]).empty?
+        limit = query.key?("limit") ? whole(query["limit"], "limit") : LeadWatchNotifications::MAX_BATCH
+        reply(200, status: "ok", data: { "notifications" => watch_notifications_store.pending(limit: limit) })
+      end
+
+      def watch_acknowledge(document)
+        raise ArgumentError, "body must be {\"acks\": [...]}" unless document.is_a?(Hash) && document.keys == ["acks"]
+        reply(200, status: "ok", data: { "recorded" => watch_notifications_store.acknowledge(document["acks"]) })
+      end
+
+      def watch_notifications_store
+        raise ResearchStore::Unavailable, "no store" unless @store
+        LeadWatchNotifications.new(@store, okx: @leaders)
       end
 
       def whole(value, name)

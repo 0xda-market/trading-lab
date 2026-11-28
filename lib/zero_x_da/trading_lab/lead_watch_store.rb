@@ -4,6 +4,7 @@
 
 require "time"
 require_relative "research_store"
+require_relative "lead_watch_notifications"
 
 module ZeroXDA
   module TradingLab
@@ -84,8 +85,10 @@ module ZeroXDA
                                              complete: complete, misses: misses)
             recorded = events.map do |kind, subject|
               row = kind == "disappeared" ? gone_row(latest.fetch(subject["sub_position_id"])) : position_row(subject)
-              row.merge("unique_code" => unique_code, "kind" => kind, "observed_at" => at, "previous_read_at" => previous)
-                 .tap { |values| insert(db, values) }
+              row.merge("unique_code" => unique_code, "kind" => kind, "observed_at" => at, "previous_read_at" => previous).tap do |values|
+                # An opening and its notifications commit together, or neither does.
+                LeadWatchNotifications.enqueue(db, values, event_id: insert(db, values), observed_at: observed_at.utc, previous_read_at: previous)
+              end
             end
             if complete
               touch(db, unique_code, at, "ok", complete_read_at: at, open_positions: positions.size)
@@ -184,10 +187,10 @@ module ZeroXDA
       end
 
       def insert(db, values)
-        db.exec_params(
-          "INSERT INTO #{S}.lead_position_events (#{COLUMNS.join(', ')}) VALUES (#{COLUMNS.each_index.map { |index| "$#{index + 1}" }.join(', ')})",
+        Integer(db.exec_params(
+          "INSERT INTO #{S}.lead_position_events (#{COLUMNS.join(', ')}) VALUES (#{COLUMNS.each_index.map { |index| "$#{index + 1}" }.join(', ')}) RETURNING id",
           COLUMNS.map { |column| column == "hidden" ? (values.fetch(column) ? "t" : "f") : values[column] }
-        )
+        ).first.fetch("id"), 10)
       end
 
       def touch(db, unique_code, at, outcome, complete_read_at: nil, open_positions: nil, error: nil)
