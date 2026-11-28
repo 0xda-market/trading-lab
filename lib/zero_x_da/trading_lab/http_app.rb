@@ -123,8 +123,10 @@ module ZeroXDA
         { "error" => "store_unavailable" }
       rescue OkxLeadTraders::RateLimited
         { "error" => "upstream_rate_limited" }
-      rescue OkxLeadTraders::Error
+      rescue OkxPublic::TransientError
         { "error" => "upstream_unavailable" }
+      rescue OkxLeadTraders::Error
+        { "error" => "upstream_data_error" }
       rescue ArgumentError, KeyError
         { "error" => "invalid_request" }
       end
