@@ -12,7 +12,33 @@ module ZeroXDA
     # Shared transport for public, unauthenticated OKX REST endpoints. It only issues GET
     # requests, sends no credentials and signs nothing, so it cannot place or cancel orders.
     class OkxPublic
-      class Error < StandardError; end
+      class Error < StandardError
+        attr_accessor :stage
+
+        # Never log OKX's arbitrary message or payload; only bounded, allowlisted diagnostics.
+        def diagnostic
+          reason = case message
+                   when /\AOKX ([A-Za-z][A-Za-z0-9]{0,30}) is invalid\z/
+                     field = Regexp.last_match(1)
+                     %w[subPos posSide openTime closeTime openAvgPx closeAvgPx subPosId instId lever pnlRatio candle].include?(field) ? "invalid_#{field}" : "invalid_field"
+                   when /\AOKX error (\d{1,8}):/ then "okx_code_#{Regexp.last_match(1)}"
+                   when /\AOKX responded with HTTP (\d{3})\z/ then "http_#{Regexp.last_match(1)}"
+                   when "OKX returned duplicate positions" then "duplicate_positions"
+                   when "OKX position belongs to another trader" then "wrong_trader"
+                   when "OKX position closes before it opens" then "invalid_position_times"
+                   when "OKX position price is not positive" then "invalid_position_price"
+                   when "OKX candle is outside the requested range" then "candle_outside_range"
+                   when "OKX candle prices are inconsistent" then "candle_price_inconsistent"
+                   when "OKX response is not JSON" then "invalid_json"
+                   when "OKX response is not an object" then "invalid_envelope"
+                   when "OKX response has no data" then "invalid_data"
+                   when "OKX response is too large" then "response_too_large"
+                   when "OKX rate limit reached" then "rate_limited"
+                   else "unclassified"
+                   end
+          { "stage" => %w[position_history fill_quotes mark_quotes].include?(stage) ? stage : "unknown", "reason" => reason }
+        end
+      end
       class RateLimited < Error; end
       class TransientError < Error; end
       class UnknownInstrument < Error; end
