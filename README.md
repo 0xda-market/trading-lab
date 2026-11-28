@@ -88,6 +88,12 @@ The result includes:
 - copied, rejected and liquidated counts;
 - `baseline_pnl`, the same copies at the leader's prices without costs; `delay_drag`, the part of it lost between the leader's fill and the follower's quote; and `cost_drag`, everything lost to delay, slippage and fees;
 - the per-trade list with the leader's prices next to the follower's fills and fill times.
+- `history_coverage`, which states how much of the trader's history the result rests on (see below).
+
+`history_coverage` keeps a short replay from being read as the trader's whole record:
+- `source` is `okx_public_closed_swap_positions` and `source_window` is `last_3_months`. `retrieved` positions were read (`pages_fetched` of at most `page_limit`, `page_size` 100) and `retrieved_period` is their actual first open to last close.
+- `pagination` is `exhausted` when OKX returned a short page and `page_limit_reached` when the page cap stopped the read, so older positions in the window may exist. Exhaustion refers to this public endpoint only: `total_history_known` is always `false`.
+- `selected` positions were replayed (`selection` is `latest_by_open_time`) and `excluded_by_selection` were not, so `selected` of `retrieved` is the sample. `simulated_period` is the span of the selected positions, `copied` and `rejected` repeat the outcome, and `missing_fill_quotes` counts positions without a market quote (`null` with `pricing: "leader"`).
 
 `pricing: "leader"` keeps the earlier optimistic model, which fills at the leader's average prices and has no price path. Use it only to see how much that assumption flatters a trader.
 
