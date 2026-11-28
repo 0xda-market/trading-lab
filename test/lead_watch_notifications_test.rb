@@ -280,6 +280,47 @@ class LeadWatchNotificationsTest < Minitest::Test
     [status, JSON.parse(output.join)]
   end
 
+  def test_prism_exports_only_pending_openings_and_journal_is_owner_bound
+    with_database do
+      now = Time.now.utc.floor(3)
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], now - 60)
+      observe([position(2, opened_at: now - 20)], now)
+      @store.with do |db|
+        Notes.queue(db, kind: "suggestion", unique_code: OTHER, dedupe_key: "suggestion:1", at: now, to: [ALICE])
+      end
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: @okx)
+      feed = "/v1/watch/prism-notifications"
+      journal = "/v1/watch/journal"
+      assert_equal 401, call(app, "GET", feed, token: "wrong").first
+      assert_equal 422, call(app, "GET", feed, query: "limit=0").first
+      pending = call(app, "GET", feed).last.dig("data", "notifications")
+      assert_equal 1, pending.size
+      id, owner, artifact = pending.first.values_at("notification_id", "owner_ref", "artifact")
+      assert_equal [ALICE, "trading-lab-lead-opening-#{id}", "trading.lead-opening"],
+                   [owner, artifact["artifact_id"], artifact["artifact_kind"]]
+      assert_equal ["OKX", "BTC-USDT-SWAP", "long", "20.000"], artifact.fetch("payload").values_at("venue", "instrument", "side", "detection_lag_seconds")
+      refute_includes JSON.generate(artifact), ALICE
+      @notes.subscribe(ALICE, CODE, "Renamed")
+      assert_equal artifact, call(app, "GET", feed).last.dig("data", "notifications", 0, "artifact")
+
+      path = "#{journal}/#{id}"
+      decision = JSON.generate(decision: "skip", reason: "Price too far from invalidation")
+      assert_equal 404, call(app, "PUT", path, body: decision, owner: BOB).first
+      assert_equal 422, call(app, "PUT", path, body: decision, owner: nil).first
+      status, first = call(app, "PUT", path, body: decision)
+      assert_equal 200, status
+      assert_equal [200, first], call(app, "PUT", path, body: decision)
+      assert_equal 409, call(app, "PUT", path, body: JSON.generate(decision: "observe", reason: "Changed")).first
+      assert_empty call(app, "GET", journal, owner: BOB).last.dig("data", "decisions")
+      assert_equal [id, "skip", "BTC-USDT-SWAP"], call(app, "GET", journal).last.dig("data", "decisions", 0).values_at("notification_id", "decision", "instrument")
+
+      @notes.acknowledge([{ "id" => Integer(id, 10), "outcome" => "sent" }])
+      assert_empty call(app, "GET", feed).last.dig("data", "notifications")
+      assert_equal ["suggestion"], call(app, "GET", "/v1/watch/notifications").last.dig("data", "notifications").map { |note| note.fetch("kind") }
+    end
+  end
+
   def test_http_view_for_subscriptions_notifications_and_acknowledgements
     okx = FakeOkx.new(OTHER => Lab::OkxLeadTraders::Error.new("OKX error 59269: This futures lead trader doesn't exist"))
     with_database(okx: okx) do

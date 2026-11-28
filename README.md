@@ -228,6 +228,32 @@ A person (through a consumer such as the Telegram bot) can subscribe to a lead t
 
 The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification.
 
+### Prism delivery and the paper journal
+
+The existing lead-watch outbox also has a versioned Prism view. The trusted Market consumer can fetch
+`GET /v1/watch/prism-notifications?limit=1..100` with the Trading Lab bearer token. Only pending fresh
+openings are exported. Each row has `notification_id`, `owner_ref`, `expires_at` and an `artifact`
+with kind `trading.lead-opening` and payload schema `trading-lab.lead-opening.v1`. The artifact contains
+the public OKX trader code, instrument, side, venue, both source timestamps in UTC, and detection lag
+in seconds as a decimal string. Its ID stays stable across retries and subscription renames.
+Keep `owner_ref` at the Market boundary. Resolve the recipient using the existing account binding;
+provide Prism with the artifact and a verified logical destination only.
+
+This view and `/v1/watch/notifications` read the same outbox. One consumer must own delivery
+of openings. Use the existing acknowledgement endpoint after successful delivery or after verifying
+a terminal recipient failure. Leave transient failures unacknowledged, and respect `expires_at`.
+Prism Hub needs an authorized private dispatch route for this artifact, with retry deduplication
+at the delivery boundary. Prism Porter renders it; the existing Telegram UI can collect the decision.
+The geographic assessment profile in Prism Signal is independent of OKX opening evidence.
+
+The trusted Market adapter can write an owner-bound decision with
+`PUT /v1/watch/journal/<notification_id>`, bearer token and `X-Trading-Watch-Owner`, with a JSON body
+containing `decision` (`observe`, `skip`, or `paper_review`) and `reason` (1–400 printable characters).
+This records one decision per opening, including after the delivery window. Identical retries return
+the original record; a different decision for the same opening returns 409. Unknown IDs and IDs
+belonging to other owners return 404. `GET /v1/watch/journal?limit=1..100` uses the same owner header
+and returns newest decisions with their opening evidence. It is paper research data.
+
 ## Deployment targets
 
 Trading Lab never calls Telegram and holds no bot token. A bot calls it, and two values on the bot's side decide which Trading Lab that is: `TRADING_LAB_ORIGIN`, the address of one target, and `TRADING_LAB_TOKEN`, equal to that target's `TRADING_LAB_SERVICE_TOKEN`. Each target has its own address and its own token, so a bot can only reach the Trading Lab it was given.

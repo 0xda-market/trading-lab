@@ -15,6 +15,7 @@ require_relative "market_tick_store"
 require_relative "telegram_signal_store"
 require_relative "lead_watch_store"
 require_relative "lead_watch_notifications"
+require_relative "prism_watch"
 require_relative "deploy_environment"
 
 module ZeroXDA
@@ -40,6 +41,9 @@ module ZeroXDA
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
       WATCH_ACKS_PATH = "/v1/watch/notifications/acks"
       WATCH_TRADER_SUMMARY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/summary\z}
+      PRISM_NOTIFICATIONS_PATH = "/v1/watch/prism-notifications"
+      WATCH_JOURNAL_PATH = "/v1/watch/journal"
+      WATCH_DECISION_PATH = %r{\A/v1/watch/journal/([1-9]\d{0,17})\z}
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
@@ -69,11 +73,13 @@ module ZeroXDA
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
         subscription = %w[PUT DELETE].include?(route.first) && WATCH_SUBSCRIPTION_PATH.match(route.last)&.captures&.first
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
+        decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
-                 ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code
+                 ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH],
+                 ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
+        return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code || decision_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
@@ -89,11 +95,13 @@ module ZeroXDA
         return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
         return watch_notifications(env["QUERY_STRING"].to_s) if route.last == WATCH_NOTIFICATIONS_PATH
         return reply(200, status: "ok", data: watch_notifications_store.summary(summary_code)) if summary_code
+        return watch_prism(route.last, env) if [PRISM_NOTIFICATIONS_PATH, WATCH_JOURNAL_PATH].include?(route.last)
         return leaders(env["QUERY_STRING"].to_s) if route.first == "GET"
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES
         document = JSON.parse(raw)
         return submit_copy_job(document, env["HTTP_X_TRADING_REPLAY_OWNER"]) if route.last == COPY_JOBS_PATH
+        return watch_decision(env, decision_id, document) if decision_id
         return watch_acknowledge(document) if route.last == WATCH_ACKS_PATH
         return copy_replay(document) if route.last == COPY_PATH
         return reply(422, error: "invalid_request") unless document.is_a?(Hash) && document.key?("events") && (document.keys - %w[events options experiment]).empty?
@@ -103,6 +111,8 @@ module ZeroXDA
         portfolio = result.slice("ending_cash", "equity", "open_positions")
         run = record(kind: "paper_replay", options: options, input: document["events"], result: result, portfolio: portfolio, experiment: experiment)
         reply(200, { status: "ok", data: result }.merge(run))
+      rescue PrismWatch::Conflict
+        reply(409, error: "research_decision_already_recorded")
       rescue CopyReplayJobs::Busy
         reply(503, error: "copy_jobs_busy")
       rescue LeadWatchNotifications::Limit => error
@@ -298,11 +308,38 @@ module ZeroXDA
       # that delivers them. Oldest first; each must be acknowledged once handled.
       def watch_notifications(raw_query)
         return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
+        reply(200, status: "ok", data: { "notifications" => watch_notifications_store.pending(limit: watch_limit(raw_query)) })
+      end
+
+      def watch_limit(raw_query)
         pairs = URI.decode_www_form(raw_query)
         query = pairs.to_h
         raise ArgumentError, "unknown or duplicate query parameter" unless pairs.size == query.size && (query.keys - %w[limit]).empty?
-        limit = query.key?("limit") ? whole(query["limit"], "limit") : LeadWatchNotifications::MAX_BATCH
-        reply(200, status: "ok", data: { "notifications" => watch_notifications_store.pending(limit: limit) })
+        query.key?("limit") ? whole(query["limit"], "limit") : LeadWatchNotifications::MAX_BATCH
+      end
+
+      def watch_prism(path, env)
+        query = env["QUERY_STRING"].to_s
+        return reply(414, error: "query_too_long") if query.bytesize > MAX_QUERY_BYTES
+        limit = watch_limit(query)
+        if path == PRISM_NOTIFICATIONS_PATH
+          return reply(200, status: "ok", data: { "notifications" => prism_watch.pending(limit: limit) })
+        end
+        reply(200, status: "ok", data: { "decisions" => prism_watch.journal(owner: env["HTTP_X_TRADING_WATCH_OWNER"], limit: limit) })
+      end
+
+      def watch_decision(env, id, document)
+        unless document.is_a?(Hash) && document.keys.sort == %w[decision reason]
+          raise ArgumentError, "body requires decision and reason"
+        end
+        entry = prism_watch.record(owner: env["HTTP_X_TRADING_WATCH_OWNER"], id: id,
+                                   decision: document.fetch("decision"), reason: document.fetch("reason"))
+        entry ? reply(200, status: "ok", data: entry) : reply(404, error: "watch_notification_not_found")
+      end
+
+      def prism_watch
+        raise ResearchStore::Unavailable, "no store" unless @store
+        PrismWatch.new(@store)
       end
 
       def watch_acknowledge(document)

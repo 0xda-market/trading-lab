@@ -156,7 +156,7 @@ module ZeroXDA
       # trader; a `suggestion` is about a trader the owner does not follow yet. `subscribed`
       # says whether the owner follows the trader now, so a consumer can offer the right button.
       # A consumer acknowledges each one it handled.
-      def pending(limit: MAX_BATCH)
+      def pending(limit: MAX_BATCH, kind: nil)
         raise ArgumentError, "limit must be 1..#{MAX_BATCH}" unless limit.is_a?(Integer) && (1..MAX_BATCH).cover?(limit)
         now = @clock.call
         @store.with do |db|
@@ -168,8 +168,9 @@ module ZeroXDA
             "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \
             "LEFT JOIN #{S}.lead_watch_deliveries d ON d.notification_id = n.id " \
             "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL) " \
+            "AND ($3::text IS NULL OR n.kind = $3) " \
             "ORDER BY n.id LIMIT $2",
-            [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit]
+            [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit, kind]
           ).map { |row| row.merge("payload" => JSON.parse(row["payload"]), "subscribed" => row["subscribed"] == "t") }
         end
       end
