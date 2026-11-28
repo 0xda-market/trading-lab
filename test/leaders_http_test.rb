@@ -143,6 +143,9 @@ class CopyReplayHTTPTest < Minitest::Test
     data = reply["data"]
     # The leader's 1 s trade (+10 %) is over before the follower's first quote: in and out at 105.
     assert_equal ["quotes", 5, 1, 1], data.values_at("pricing", "follower_delay_seconds", "copied", "positions_available")
+    coverage = data.fetch("history_coverage")
+    assert_equal ["exhausted", 1, 1, 0, 1, 0, false], coverage.values_at("pagination", "retrieved", "selected", "excluded_by_selection", "copied", "missing_fill_quotes", "total_history_known")
+    assert_equal data.fetch("period"), coverage.fetch("simulated_period")
     assert_equal %w[105.0 105.0 100.0 110.0], data["trades"].first.values_at("entry", "exit", "leader_entry", "leader_exit")
     assert_equal %w[1000.0 10.0 10.0], data.values_at("equity", "baseline_pnl", "delay_drag")
     calls = @candles.calls.size
