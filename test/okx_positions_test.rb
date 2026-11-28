@@ -58,6 +58,26 @@ class OkxPositionsTest < Minitest::Test
     assert_equal({ "from" => nil, "to" => nil }, api.position_history(CODE).dig("coverage", "retrieved_period"))
   end
 
+  def test_identical_repeated_page_stops_with_explicit_incomplete_coverage
+    full = (1..100).map { |id| row(id) }
+    api, requests = client([full, full.reverse, [row(101)]])
+    history = api.position_history(CODE)
+    assert_equal 100, history.fetch("positions").size
+    assert_equal ["pagination_stalled", 2, false], history.fetch("coverage").values_at("pagination", "pages_fetched", "total_history_known")
+    assert_equal 2, requests.size
+    conflicting, = client([full, full.map { |item| item.merge("closeAvgPx" => "30000") }])
+    assert_raises(Lead::Error) { conflicting.position_history(CODE) }
+  end
+
+  def test_validation_diagnostics_are_safe
+    api, = client([[row(1, closeTime: "private-value")]])
+    error = assert_raises(Lead::Error) { api.position_history(CODE) }
+    assert_equal({ "stage" => "position_history", "reason" => "invalid_closeTime" }, error.diagnostic)
+    error = Lead::Error.new("OKX error 51000: private-value")
+    assert_equal({ "stage" => "unknown", "reason" => "okx_code_51000" }, error.diagnostic)
+    refute_includes error.diagnostic.to_s, "private-value"
+  end
+
   def test_rejects_untrusted_rows_and_arguments
     api, = client([])
     assert_raises(ArgumentError) { api.positions("../x") }
