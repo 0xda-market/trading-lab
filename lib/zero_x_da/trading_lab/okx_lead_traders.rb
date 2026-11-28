@@ -58,18 +58,27 @@ module ZeroXDA
         rows = []
         after = nil
         pages_fetched = 0
-        exhausted = false
+        pagination = "page_limit_reached"
+        previous_page = nil
         max_pages.times do
           query = { "instType" => "SWAP", "uniqueCode" => unique_code.to_s, "limit" => "100" }
           query["after"] = after if after
           data = @okx.data(POSITIONS_PATH, query, retry_transient: true)
           page = data.map { |row| position(row, unique_code.to_s) }
-          rows.concat(page)
           pages_fetched += 1
-          if page.size < 100
-            exhausted = true
+          # Some responses repeat the entire previous page despite a cursor. Keep the
+          # already validated sample, explicitly disclose stalled coverage; conflicting
+          # or partially overlapping pages still fail closed.
+          if previous_page && !page.empty? && page.sort_by { |row| row["sub_position_id"] } == previous_page
+            pagination = "pagination_stalled"
             break
           end
+          rows.concat(page)
+          if page.size < 100
+            pagination = "exhausted"
+            break
+          end
+          previous_page = page.sort_by { |row| row["sub_position_id"] }
           after = page.map { |row| row["sub_position_id"] }.min_by(&:to_i)
         end
         unique = rows.uniq { |row| row["sub_position_id"] }
@@ -78,12 +87,15 @@ module ZeroXDA
         { "positions" => positions, "coverage" => {
           "source" => "okx_public_closed_swap_positions", "source_window" => "last_3_months",
           "pages_fetched" => pages_fetched, "page_limit" => max_pages, "page_size" => 100,
-          "pagination" => exhausted ? "exhausted" : "page_limit_reached",
+          "pagination" => pagination,
           "total_history_known" => false,
           "retrieved" => positions.size,
           "retrieved_period" => { "from" => positions.map { |row| row["opened_at"] }.min,
                                   "to" => positions.map { |row| row["closed_at"] }.max }
         } }
+      rescue Error => error
+        error.stage ||= "position_history"
+        raise
       end
 
       private
