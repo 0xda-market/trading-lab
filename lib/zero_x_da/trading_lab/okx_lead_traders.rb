@@ -20,6 +20,10 @@ module ZeroXDA
       POSITIONS_PATH = "/api/v5/copytrading/public-subpositions-history"
       CURRENT_POSITIONS_PATH = "/api/v5/copytrading/public-current-subpositions"
       CURRENT_POSITIONS_LIMIT = 100
+      PNL_PATH = "/api/v5/copytrading/public-pnl"
+      STATS_PATH = "/api/v5/copytrading/public-stats"
+      # OKX lastDays code for the last 90 days, the window the leaderboard ranks by.
+      LAST_90_DAYS = "3"
       MAX_POSITION_PAGES = 3
       SUB_POSITION_ID = /\A\d{1,24}\z/
       INSTRUMENT = /\A[A-Z0-9]{1,20}-[A-Z0-9]{2,10}-SWAP\z/
@@ -35,6 +39,20 @@ module ZeroXDA
 
       def self.default_transport
         OkxPublic.default_transport
+      end
+
+      # The same PostgreSQL advisory lock coordinates the API and watcher.
+      # Hold it through the request so a stalled caller cannot bunch reserved slots.
+      def self.coordinated(store, transport: default_transport)
+        new(transport: lambda do |uri|
+          store.with do |db|
+            db.transaction do
+              db.exec("SELECT pg_advisory_xact_lock(1847936502)")
+              sleep(MIN_INTERVAL_SECONDS)
+              transport.call(uri)
+            end
+          end
+        end)
       end
 
       def initialize(transport: self.class.default_transport, clock: OkxPublic.monotonic, sleeper: ->(seconds) { sleep(seconds) }, throttle: SHARED_THROTTLE, origin: ORIGIN)
@@ -136,6 +154,34 @@ module ZeroXDA
           "complete" => rows.size < CURRENT_POSITIONS_LIMIT }
       rescue Error => error
         error.stage ||= "current_positions"
+        raise
+      end
+
+      # One trader's 90-day record, from the public pnl and stats endpoints: cumulative PnL and
+      # return as of the latest day, the change of that cumulative return over the last day, and
+      # win ratio with profitable and losing days. Read-only, no credentials.
+      def trader_summary(unique_code)
+        raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
+        query = { "instType" => "SWAP", "uniqueCode" => unique_code.to_s, "lastDays" => LAST_90_DAYS }
+        days = @okx.data(PNL_PATH, query, retry_transient: true).map do |row|
+          { "begin_ms" => Integer(field(row, "beginTs", /\A\d{13}\z/), 10), "pnl" => decimal(row, "pnl"), "pnl_ratio" => decimal(row, "pnlRatio") }
+        end.sort_by { |day| -day["begin_ms"] }
+        stats = @okx.data(STATS_PATH, query, retry_transient: true)
+        raise Error, "OKX stats response must hold one row" unless stats.size == 1
+        latest, previous = days
+        {
+          "unique_code" => unique_code.to_s,
+          "window_days" => 90,
+          "as_of" => latest && Time.at(Rational(latest["begin_ms"], 1000)).utc.iso8601(3),
+          "pnl_90d" => latest&.fetch("pnl"),
+          "pnl_ratio_90d" => latest&.fetch("pnl_ratio"),
+          "pnl_ratio_change_1d" => latest && previous && (BigDecimal(latest["pnl_ratio"]) - BigDecimal(previous["pnl_ratio"])).to_s("F"),
+          "win_ratio_90d" => decimal(stats.first, "winRatio"),
+          "profit_days_90d" => count(stats.first, "profitDays"),
+          "loss_days_90d" => count(stats.first, "lossDays")
+        }
+      rescue Error => error
+        error.stage ||= "trader_summary"
         raise
       end
 
