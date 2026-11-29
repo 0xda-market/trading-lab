@@ -139,6 +139,10 @@ module ZeroXDA
         end
       end
 
+      def independent_connection
+        self.class.new(@url)
+      end
+
       private
 
       def connection

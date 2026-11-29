@@ -3,6 +3,7 @@
 # frozen_string_literal: true
 
 require_relative "okx_lead_traders"
+require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
 
 module ZeroXDA
@@ -21,7 +22,7 @@ module ZeroXDA
       RETRYABLE = [OkxPublic::Error, ResearchStore::Unavailable].freeze
 
       # `subscribed` returns the traders people subscribed to; they are watched after the
-      # configured `leaders`, up to MAX_LEADERS in all, earliest subscriptions first.
+      # configured `leaders`, with the configured and subscribed sets bounded independently.
       def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] },
                      clock: -> { Time.now.utc }, sleeper: ->(seconds) { sleep(seconds) }, stop: -> { false }, log: ->(line) { warn(line) })
         @leaders = leaders.map(&:to_s)
@@ -74,11 +75,7 @@ module ZeroXDA
       # be read the configured list still runs.
       def targets
         wished = @subscribed.call.map(&:to_s).select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
-        all = (@leaders + wished).uniq
-        if all.size > MAX_LEADERS
-          @log.call("lead watcher: #{all.size - MAX_LEADERS} subscribed traders over capacity (#{MAX_LEADERS}) are not watched")
-        end
-        all.first(MAX_LEADERS)
+        (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS)).uniq
       rescue *RETRYABLE => error
         @log.call("lead watcher: subscriptions unavailable, watching the configured list only: #{error.message}")
         @leaders

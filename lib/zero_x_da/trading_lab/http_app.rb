@@ -43,7 +43,7 @@ module ZeroXDA
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
-      def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: OkxLeadTraders.new, leaders_cache: LeaderboardCache.new,
+      def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: nil, leaders_cache: LeaderboardCache.new,
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
                      environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new)
@@ -53,7 +53,7 @@ module ZeroXDA
         # tell a development origin from production before giving a bot its token.
         environment = DeployEnvironment.validate(environment)
         @health = environment ? { status: "ok", environment: environment } : { status: "ok" }
-        @leaders = leaders
+        @leaders = leaders || (store ? OkxLeadTraders.coordinated(store.independent_connection) : OkxLeadTraders.new)
         @leaders_cache = leaders_cache
         @positions_cache = positions_cache
         @quotes = quotes
