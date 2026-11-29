@@ -101,6 +101,20 @@ module ZeroXDA
         recorded
       end
 
+      # Tells every current subscriber of `unique_code` that the trader is on a losing streak. A
+      # streak is queued once per owner however long it grows: it is identified by the close that
+      # ended the streak before it. Returns how many notifications were queued.
+      def queue_loss_streak(unique_code, streak, at)
+        @store.with do |db|
+          db.transaction do
+            LeadWatchNotifications.queue(
+              db, kind: "loss_streak", unique_code: unique_code, at: at.utc, to: :subscribers,
+                  dedupe_key: "loss_streak:#{unique_code}:#{streak.fetch('after') || 'start'}", payload: streak
+            )
+          end
+        end
+      end
+
       # A read that failed records no event, only that the attempt happened and why it failed.
       def record_failure(unique_code, attempted_at, message)
         @store.with { |db| touch(db, unique_code, attempted_at.utc.iso8601(6), "error", error: message.to_s[0, MAX_ERROR_CHARACTERS]) }
