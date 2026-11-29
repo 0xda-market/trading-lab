@@ -5,6 +5,7 @@
 require_relative "okx_lead_traders"
 require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
+require_relative "lead_loss_streak"
 
 module ZeroXDA
   module TradingLab
@@ -20,6 +21,9 @@ module ZeroXDA
       MIN_INTERVAL_SECONDS = 15
       MAX_LEADERS = 50
       RETRYABLE = [OkxPublic::Error, ResearchStore::Unavailable].freeze
+      # How long a position that left the open list may stay absent from the public closed
+      # history before the lab stops waiting for it (OKX may lag, or never publish the close).
+      CLOSE_CONFIRMATION_SECONDS = 1800
 
       # `subscribed` returns the traders people subscribed to; they are watched after the
       # configured `leaders`, with the configured and subscribed sets bounded independently.
@@ -39,6 +43,7 @@ module ZeroXDA
         @stop = stop
         @log = log
         @misses = Hash.new { |hash, code| hash[code] = {} }
+        @unconfirmed = Hash.new { |hash, code| hash[code] = {} }
       end
 
       # Polls until stopped; `once` ends after the first cycle.
@@ -53,6 +58,7 @@ module ZeroXDA
       # One pass over every watched trader. A trader that fails does not stop the others, and
       # a failed read records nothing, so an outage is never taken for a close.
       def cycle
+        followed = followed_codes
         targets.each do |code|
           break if @stop.call
           guarded(code) do
@@ -67,7 +73,9 @@ module ZeroXDA
             end
             events = @store.observe(code, read.fetch("positions"), observed_at, complete: read.fetch("complete"), misses: @misses[code])
             report(code, events)
+            note_disappearances(code, events, observed_at) if followed.include?(code)
           end
+          check_losing_streak(code, @clock.call) if followed.include?(code) && !@unconfirmed[code].empty?
         end
       end
 
@@ -82,6 +90,41 @@ module ZeroXDA
       end
 
       private
+
+      # Only traders somebody follows are checked for a losing streak: it costs a request.
+      def followed_codes
+        @subscribed.call.map(&:to_s)
+      rescue *RETRYABLE
+        []
+      end
+
+      def note_disappearances(code, events, observed_at)
+        events.each { |event| @unconfirmed[code][event.fetch("sub_position_id")] ||= observed_at if event.fetch("kind") == "disappeared" }
+      end
+
+      # A position that left the open list has closed once OKX's public history lists it. Then the
+      # trader's latest closes are weighed: a streak of losses is queued for the followers. A read
+      # that fails keeps the positions waiting, and never touches the trader's observation status.
+      def check_losing_streak(code, now)
+        waiting = @unconfirmed[code]
+        history = @okx.position_history(code, max_pages: 1)
+        rows = history.fetch("positions")
+        listed = rows.map { |row| row.fetch("sub_position_id") }
+        confirmed = waiting.keys & listed
+        confirmed.each { |id| waiting.delete(id) }
+        waiting.delete_if do |id, since|
+          expired = now - since > CLOSE_CONFIRMATION_SECONDS
+          @log.call("lead watcher: #{code}: position #{id} is still not in the public closed history; no longer waiting") if expired
+          expired
+        end
+        return if confirmed.empty?
+        streak = LeadLossStreak.assess(rows, exhausted: history.dig("coverage", "pagination") == "exhausted")
+        return unless streak
+        queued = @store.queue_loss_streak(code, streak, now)
+        @log.call("lead watcher: #{code} LOSING STREAK #{streak.fetch('losses')} queued=#{queued}")
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: #{code}: closed history unavailable, will retry: #{error.message}")
+      end
 
       def report(code, events)
         return if events.empty?
