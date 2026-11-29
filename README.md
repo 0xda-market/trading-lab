@@ -212,19 +212,19 @@ Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEA
 - `GET /v1/watch/leaders/lag` returns `measured`, `unmeasured` and `clock_anomalies` openings with `min`, `median`, `p90` and `max` lag in seconds.
 - `GET /v1/watch/leaders/status` returns, per trader, the latest attempt and its outcome (`ok`, `error` or `full_page`), the last error, the number of open positions at the last complete read and `complete_read_age_seconds`. A running process is not a healthy observation: this is what tells a stale or failing trader from a quiet one.
 
-**Single writer.** Events are numbered by a sequence, which is not commit order. With several producers a consumer reading `id > after` could step past a row that has not committed yet, so run exactly one watcher. Parallel producers need serialized publication or an outbox with an acknowledged cursor first. The throttle is also per process: another process on the same IP (the Trading Lab service answering leaderboard requests) is not coordinated with the watcher.
+**Single writer.** Events are numbered by a sequence, which is not commit order. With several producers a consumer reading `id > after` could step past a row that has not committed yet, so run exactly one watcher. Parallel producers need serialized publication or an outbox with an acknowledged cursor first. The database-backed Trading Lab API and watcher coordinate public lead-trader requests using a PostgreSQL advisory lock. Standalone clients outside these two processes have their own limiters.
 
 ### Subscriptions and notifications
 
 A person (through a consumer such as the Telegram bot) can subscribe to a lead trader and be told when that trader opens a position. Trading Lab decides **whether** an opening is worth telling and keeps what was told; the consumer decides how and to whom. Trading Lab still never calls Telegram.
 
 - **Who.** Every call names an opaque owner in `X-Trading-Watch-Owner` (64 hex characters the consumer derives from its own user id, e.g. an HMAC); the lab never learns who it is. `GET /v1/watch/subscriptions` lists the owner's subscriptions with the trader's observation status, `PUT /v1/watch/subscriptions/<unique_code>` with `{"label": "..."}` subscribes or renames, and `DELETE` removes. Subscribing reads the trader once from OKX: a trader OKX answers `59269` for is refused (`422 trader_unobservable`), and the answer reports how many of its open positions OKX hides. An owner may hold 20 subscriptions and at most 50 distinct traders may be subscribed in all (`409 subscription_limit` or `watch_capacity`).
-- **Watched.** The watcher reads its configured list and then every subscribed trader, earliest subscription first, up to 50 in all. A newly subscribed trader starts with a baseline, so subscribing never announces positions that were already open.
+- **Watched.** The watcher reads its configured list and then every subscribed trader, earliest subscription first. Each list holds up to 50 codes and overlaps are read once, for at most 100 reads per cycle. The first recorded read for a trader establishes its baseline. Subscribing again does not reset that baseline. A position discovered after a gap must still pass the freshness checks.
 - **Freshness policy.** An opening is queued only if it names its instrument and side, carries OKX's open time, was seen at most 600 seconds after that time and at most 600 seconds after the trader's previous complete read. A hidden position, one first seen after an outage or a clock anomaly is recorded as an event but never announced.
-- **Outbox, not a cursor.** A notification has a `kind`: `opened` (a fresh opening, written for each current subscriber in the same transaction as the opening), `loss_streak` (news about a followed trader) or `suggestion` (a trader the owner does not follow yet); the last two carry their facts in `payload`, and a `dedupe_key` queues the same thing once per owner. `GET /v1/watch/notifications?limit=<1..100>` returns undelivered ones, oldest first, for 900 seconds after they were queued: telling someone later would be the stale alert the policy prevents. News about a trader is handed out only while the owner still follows it; `subscribed` tells the consumer which button to offer.
+- **Outbox, not a cursor.** A notification has a `kind`: `opened` (a fresh opening, written for each current subscriber in the same transaction as the opening), `loss_streak` (news about a followed trader) or `suggestion` (a trader the owner does not follow yet); the last two carry their facts in `payload`, and a `dedupe_key` queues the same thing once per owner. `GET /v1/watch/notifications?limit=<1..100>` returns undelivered suggestions and loss streaks, oldest first, for 900 seconds after they were queued: telling someone later would be the stale alert the policy prevents. News about a trader is handed out only while the owner still follows it; `subscribed` tells the consumer which button to offer.
 - **Trader summary.** `GET /v1/watch/traders/<unique_code>/summary` returns the 90-day record from OKX's public pnl and stats endpoints: cumulative PnL and return as of the latest day, the change of that return over the last day, win ratio and profitable and losing days. A trader OKX does not serve is `422 trader_unobservable`. The consumer acknowledges each with `POST /v1/watch/notifications/acks` `{"acks": [{"id": 1, "outcome": "sent" | "undeliverable"}]}`; a repeated acknowledgement keeps the first outcome. Delivery is at least once.
 
-**Still not done (trading-lab#28).** A known id is never refreshed, so a partial reduction, a size change or a position whose details become visible is not recorded, and `disappeared` is not confirmed against closed history: only openings are announced. The watcher must still run as a single instance, and the OKX throttle is per process.
+**Still not done (trading-lab#28).** A known id is never refreshed, so a partial reduction, a size change or a position whose details become visible is not recorded, and `disappeared` is not confirmed against closed history: only openings are announced. The watcher must still run as a single instance. Live notifications remain gated by issue #28.
 
 The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification.
 
@@ -239,9 +239,13 @@ in seconds as a decimal string. Its ID stays stable across retries and subscript
 Keep `owner_ref` at the Market boundary. Resolve the recipient using the existing account binding;
 provide Prism with the artifact and a verified logical destination only.
 
-This view and `/v1/watch/notifications` read the same outbox. One consumer must own delivery
-of openings. Use the existing acknowledgement endpoint after successful delivery or after verifying
-a terminal recipient failure. Leave transient failures unacknowledged, and respect `expires_at`.
+The Prism feed exclusively exposes openings. Acknowledge them with
+`POST /v1/watch/prism-notifications/acks` using the same acknowledgement body as the regular feed.
+The regular feed and its acknowledgement route handle suggestions and loss streaks. Acknowledgements
+for the other feed are rejected. The Market consumer acknowledges after successful delivery or a
+verified terminal recipient failure, leaves transient failures unacknowledged and respects `expires_at`.
+Artifact IDs are local to one database. Route each database to its own transport deduplication
+scope. Production Market must use the production Trading Lab database.
 Prism Hub needs an authorized private dispatch route for this artifact, with retry deduplication
 at the delivery boundary. Prism Porter renders it; the existing Telegram UI can collect the decision.
 The geographic assessment profile in Prism Signal is independent of OKX opening evidence.
@@ -250,7 +254,7 @@ The trusted Market adapter can write an owner-bound decision with
 `PUT /v1/watch/journal/<notification_id>`, bearer token and `X-Trading-Watch-Owner`, with a JSON body
 containing `decision` (`observe`, `skip`, or `paper_review`) and `reason` (1–400 printable characters).
 This records one decision per opening, including after the delivery window. Identical retries return
-the original record; a different decision for the same opening returns 409. Unknown IDs and IDs
+the original record; changing the decision or its reason for the same opening returns 409. Unknown IDs and IDs
 belonging to other owners return 404. `GET /v1/watch/journal?limit=1..100` uses the same owner header
 and returns newest decisions with their opening evidence. It is paper research data.
 

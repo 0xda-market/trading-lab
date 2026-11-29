@@ -39,6 +39,7 @@ module ZeroXDA
       WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
+      PRISM_ACKS_PATH = "/v1/watch/prism-notifications/acks"
       WATCH_ACKS_PATH = "/v1/watch/notifications/acks"
       WATCH_TRADER_SUMMARY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/summary\z}
       PRISM_NOTIFICATIONS_PATH = "/v1/watch/prism-notifications"
@@ -47,7 +48,7 @@ module ZeroXDA
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
 
-      def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: OkxLeadTraders.new, leaders_cache: LeaderboardCache.new,
+      def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: nil, leaders_cache: LeaderboardCache.new,
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
                      environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new)
@@ -57,7 +58,7 @@ module ZeroXDA
         # tell a development origin from production before giving a bot its token.
         environment = DeployEnvironment.validate(environment)
         @health = environment ? { status: "ok", environment: environment } : { status: "ok" }
-        @leaders = leaders
+        @leaders = leaders || (store ? OkxLeadTraders.coordinated(store.independent_connection) : OkxLeadTraders.new)
         @leaders_cache = leaders_cache
         @positions_cache = positions_cache
         @quotes = quotes
@@ -77,7 +78,7 @@ module ZeroXDA
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
-                 ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH],
+                 ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code || decision_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
@@ -102,7 +103,7 @@ module ZeroXDA
         document = JSON.parse(raw)
         return submit_copy_job(document, env["HTTP_X_TRADING_REPLAY_OWNER"]) if route.last == COPY_JOBS_PATH
         return watch_decision(env, decision_id, document) if decision_id
-        return watch_acknowledge(document) if route.last == WATCH_ACKS_PATH
+        return watch_acknowledge(document, opening: route.last == PRISM_ACKS_PATH) if [WATCH_ACKS_PATH, PRISM_ACKS_PATH].include?(route.last)
         return copy_replay(document) if route.last == COPY_PATH
         return reply(422, error: "invalid_request") unless document.is_a?(Hash) && document.key?("events") && (document.keys - %w[events options experiment]).empty?
         experiment = experiment(document)
@@ -308,7 +309,7 @@ module ZeroXDA
       # that delivers them. Oldest first; each must be acknowledged once handled.
       def watch_notifications(raw_query)
         return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
-        reply(200, status: "ok", data: { "notifications" => watch_notifications_store.pending(limit: watch_limit(raw_query)) })
+        reply(200, status: "ok", data: { "notifications" => watch_notifications_store.pending(limit: watch_limit(raw_query), opening: false) })
       end
 
       def watch_limit(raw_query)
@@ -342,9 +343,9 @@ module ZeroXDA
         PrismWatch.new(@store)
       end
 
-      def watch_acknowledge(document)
+      def watch_acknowledge(document, opening:)
         raise ArgumentError, "body must be {\"acks\": [...]}" unless document.is_a?(Hash) && document.keys == ["acks"]
-        reply(200, status: "ok", data: { "recorded" => watch_notifications_store.acknowledge(document["acks"]) })
+        reply(200, status: "ok", data: { "recorded" => watch_notifications_store.acknowledge(document["acks"], opening: opening) })
       end
 
       def watch_notifications_store

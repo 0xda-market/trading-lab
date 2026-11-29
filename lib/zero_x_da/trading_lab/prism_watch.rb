@@ -21,7 +21,7 @@ module ZeroXDA
       end
 
       def pending(limit:)
-        LeadWatchNotifications.new(@store).pending(limit: limit, kind: "opened").map do |notification|
+        LeadWatchNotifications.new(@store).pending(limit: limit, opening: true).map do |notification|
           id = notification.fetch("id")
           {
             "notification_id" => id,

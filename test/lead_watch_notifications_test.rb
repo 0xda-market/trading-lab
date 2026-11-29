@@ -267,8 +267,8 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert(logs.any? { |line| line.include?("configured list only") })
       many = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, interval_seconds: 15,
                                   subscribed: -> { Array.new(60) { |index| format("%016X", index + 1) } }, clock: -> { T0 }, log: ->(line) { logs << line })
-      assert_equal 50, many.targets.size
-      assert(logs.any? { |line| line.include?("11 subscribed traders over capacity") })
+      assert_equal 51, many.targets.size
+      assert_includes many.targets, format("%016X", 50)
     end
   end
 
@@ -338,11 +338,13 @@ class LeadWatchNotificationsTest < Minitest::Test
       now = Time.now.utc
       @watch.observe(CODE, [position(1)], now - 60, complete: true, misses: {})
       @watch.observe(CODE, [position(1), position(2, opened_at: now - 20)], now, complete: true, misses: {})
-      status, body = call(app, "GET", "/v1/watch/notifications", owner: nil, query: "limit=10")
+      status, body = call(app, "GET", "/v1/watch/prism-notifications", owner: nil, query: "limit=10")
       notes = body.dig("data", "notifications")
-      assert_equal [200, ["2"]], [status, notes.map { |item| item["sub_position_id"] }]
-      ack = JSON.generate(acks: [{ id: Integer(notes.first["id"], 10), outcome: "sent" }])
-      assert_equal [200, 1], call(app, "POST", "/v1/watch/notifications/acks", body: ack, owner: nil).then { |s, b| [s, b.dig("data", "recorded")] }
+      assert_equal [200, ["long"]], [status, notes.map { |item| item.dig("artifact", "payload", "side") }]
+      assert_empty call(app, "GET", "/v1/watch/notifications", owner: nil).last.dig("data", "notifications")
+      ack = JSON.generate(acks: [{ id: Integer(notes.first["notification_id"], 10), outcome: "sent" }])
+      assert_equal 422, call(app, "POST", "/v1/watch/notifications/acks", body: ack, owner: nil).first
+      assert_equal [200, 1], call(app, "POST", "/v1/watch/prism-notifications/acks", body: ack, owner: nil).then { |s, b| [s, b.dig("data", "recorded")] }
       assert_equal [], call(app, "GET", "/v1/watch/notifications", owner: nil).last.dig("data", "notifications")
       assert_equal 422, call(app, "POST", "/v1/watch/notifications/acks", body: JSON.generate(acks: [{ id: 999, outcome: "sent" }]), owner: nil).first
       assert_equal 422, call(app, "GET", "/v1/watch/notifications", owner: nil, query: "limit=0").first

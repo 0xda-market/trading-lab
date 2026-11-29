@@ -136,7 +136,7 @@ def watch_leaders(argv)
   stopping = false
   %w[INT TERM].each { |signal| trap(signal) { stopping = true } }
   subscriptions = lab::LeadWatchNotifications.new(store)
-  lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), interval_seconds: options[:interval_seconds],
+  lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
                        subscribed: -> { subscriptions.subscribed_traders }, stop: -> { stopping }).run(once: options[:once] == true)
 end
 

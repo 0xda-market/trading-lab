@@ -41,6 +41,20 @@ module ZeroXDA
         OkxPublic.default_transport
       end
 
+      # The same PostgreSQL advisory lock coordinates the API and watcher.
+      # Hold it through the request so a stalled caller cannot bunch reserved slots.
+      def self.coordinated(store, transport: default_transport)
+        new(transport: lambda do |uri|
+          store.with do |db|
+            db.transaction do
+              db.exec("SELECT pg_advisory_xact_lock(1847936502)")
+              sleep(MIN_INTERVAL_SECONDS)
+              transport.call(uri)
+            end
+          end
+        end)
+      end
+
       def initialize(transport: self.class.default_transport, clock: OkxPublic.monotonic, sleeper: ->(seconds) { sleep(seconds) }, throttle: SHARED_THROTTLE, origin: ORIGIN)
         @okx = OkxPublic.new(transport: transport, clock: clock, sleeper: sleeper, throttle: throttle, origin: origin,
                              min_interval: MIN_INTERVAL_SECONDS)
