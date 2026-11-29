@@ -156,7 +156,7 @@ module ZeroXDA
       # trader; a `suggestion` is about a trader the owner does not follow yet. `subscribed`
       # says whether the owner follows the trader now, so a consumer can offer the right button.
       # A consumer acknowledges each one it handled.
-      def pending(limit: MAX_BATCH)
+      def pending(limit: MAX_BATCH, opening: nil)
         raise ArgumentError, "limit must be 1..#{MAX_BATCH}" unless limit.is_a?(Integer) && (1..MAX_BATCH).cover?(limit)
         now = @clock.call
         @store.with do |db|
@@ -168,8 +168,9 @@ module ZeroXDA
             "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \
             "LEFT JOIN #{S}.lead_watch_deliveries d ON d.notification_id = n.id " \
             "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL) " \
+            "AND ($3::boolean IS NULL OR (n.kind = 'opened') = $3) " \
             "ORDER BY n.id LIMIT $2",
-            [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit]
+            [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit, opening]
           ).map { |row| row.merge("payload" => JSON.parse(row["payload"]), "subscribed" => row["subscribed"] == "t") }
         end
       end
@@ -184,7 +185,7 @@ module ZeroXDA
 
       # Records what the consumer did with each notification. Unknown ids are refused; an id
       # already acknowledged keeps its first outcome. Returns how many were newly recorded.
-      def acknowledge(acks)
+      def acknowledge(acks, opening: nil)
         raise ArgumentError, "acks must be a list of 1..#{MAX_BATCH}" unless acks.is_a?(Array) && (1..MAX_BATCH).cover?(acks.size)
         rows = acks.map do |ack|
           raise ArgumentError, "each ack needs id and outcome" unless ack.is_a?(Hash) && (ack.keys - %w[id outcome]).empty?
@@ -196,7 +197,7 @@ module ZeroXDA
         at = @clock.call.iso8601(6)
         @store.with do |db|
           db.transaction do
-            known = db.exec_params("SELECT id FROM #{S}.lead_watch_notifications WHERE id = ANY($1::bigint[])", ["{#{rows.map(&:first).join(',')}}"])
+            known = db.exec_params("SELECT id FROM #{S}.lead_watch_notifications WHERE id = ANY($1::bigint[]) AND ($2::boolean IS NULL OR (kind = 'opened') = $2)", ["{#{rows.map(&:first).join(',')}}", opening])
                       .map { |row| Integer(row["id"], 10) }
             missing = rows.map(&:first) - known
             raise ArgumentError, "unknown notification #{missing.first}" unless missing.empty?
