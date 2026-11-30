@@ -18,17 +18,17 @@ module ZeroXDA
     # acknowledged cursor replaces this one.
     class LeadWatchStore
       S = ResearchStore::SCHEMA
-      KINDS = %w[baseline opened seen disappeared updated revealed].freeze
-      # What a position's latest confirmed state says: listed by the watcher, or gone from its
-      # reads and waiting for the closed history to say what happened.
-      STATUSES = %w[open close_pending].freeze
+      KINDS = %w[baseline opened seen disappeared updated revealed closed].freeze
+      # What a position's latest confirmed state says: listed by the watcher; gone from its reads
+      # and waiting for the closed history; found there; or never found there in time.
+      STATUSES = %w[open close_pending closed close_unconfirmed].freeze
       # A position must be missing from this many consecutive complete reads before it counts
       # as disappeared, so one odd response cannot invent a disappearance and a later "opening".
       CONFIRM_MISSES = 2
       MAX_LIMIT = 200
       MAX_ERROR_CHARACTERS = 200
       COLUMNS = %w[unique_code sub_position_id kind observed_at previous_read_at exchange_opened_at hidden instrument side leverage
-                   open_price size margin mark_price unrealized_pnl previous_size].freeze
+                   open_price size margin mark_price unrealized_pnl previous_size exchange_closed_at close_price].freeze
       DETAILS = %w[hidden instrument side leverage open_price size margin exchange_opened_at].freeze
       STATE_DETAILS = %w[instrument side leverage open_price size margin exchange_opened_at].freeze
 
@@ -103,7 +103,7 @@ module ZeroXDA
               "SELECT DISTINCT ON (sub_position_id) id, sub_position_id, kind, hidden, instrument, side, leverage, open_price, size, margin, " \
               "exchange_opened_at FROM #{S}.lead_position_events WHERE unique_code = $1 ORDER BY sub_position_id, id DESC", [unique_code]
             ).to_h { |row| [row["sub_position_id"], row] }
-            open_ids = latest.reject { |_, row| row["kind"] == "disappeared" }.keys
+            open_ids = latest.reject { |_, row| %w[disappeared closed].include?(row["kind"]) }.keys
             events, counts = self.class.plan(positions: positions, open_ids: open_ids, ever_ids: latest.keys, first_sight: first_sight,
                                              complete: complete, misses: misses, known: latest.slice(*open_ids))
             event_ids = {}
@@ -146,6 +146,54 @@ module ZeroXDA
         end
       end
 
+      # Positions of `unique_code` gone from its reads whose close is not confirmed yet, with the
+      # lab's time of the disappearance: {sub_position_id => Time}.
+      def pending_closes(unique_code)
+        @store.with do |db|
+          db.exec_params("SELECT sub_position_id, disappeared_at FROM #{S}.lead_position_states WHERE unique_code = $1 AND status = 'close_pending' " \
+                         "ORDER BY disappeared_at, sub_position_id::numeric", [unique_code]).to_h do |row|
+            [row.fetch("sub_position_id"), Time.parse(row.fetch("disappeared_at")).utc]
+          end
+        end
+      end
+
+      # The closed history listed a pending position: records a `closed` event with OKX's close time
+      # and, when OKX gave one, its average close price, and moves the state to `closed`. `close` is
+      # a row of OkxLeadTraders#position_history's "closes". Returns the event, or nil when the
+      # position is no longer pending (listed again, or confirmed already).
+      def confirm_close(unique_code, close, at)
+        stamp = at.utc.iso8601(6)
+        id = close.fetch("sub_position_id")
+        @store.with do |db|
+          db.transaction do
+            db.exec_params("SELECT pg_advisory_xact_lock(hashtext($1))", ["lead_watch:#{unique_code}"])
+            state = db.exec_params("SELECT * FROM #{S}.lead_position_states WHERE unique_code = $1 AND sub_position_id = $2 AND status = 'close_pending'",
+                                   [unique_code, id]).first
+            next nil unless state
+            previous = db.exec_params("SELECT last_complete_read_at FROM #{S}.lead_watch_status WHERE unique_code = $1", [unique_code]).first&.fetch("last_complete_read_at")
+            values = gone_row(state).merge("unique_code" => unique_code, "kind" => "closed", "observed_at" => stamp, "previous_read_at" => previous,
+                                           "exchange_closed_at" => close.fetch("closed_at"), "close_price" => close["close_price"])
+            event_id = insert(db, values)
+            db.exec_params(
+              "UPDATE #{S}.lead_position_states SET status = 'closed', exchange_closed_at = $3, close_price = $4, close_confirmed_at = $5, " \
+              "last_event_id = $6, changed_at = $5 WHERE unique_code = $1 AND sub_position_id = $2",
+              [unique_code, id, values["exchange_closed_at"], values["close_price"], stamp, event_id]
+            )
+            values.merge("id" => event_id)
+          end
+        end
+      end
+
+      # The closed history never listed a pending position in time: nothing about its close is
+      # claimed. Returns whether the state changed.
+      def give_up_close(unique_code, sub_position_id, at)
+        stamp = at.utc.iso8601(6)
+        @store.with do |db|
+          db.exec_params("UPDATE #{S}.lead_position_states SET status = 'close_unconfirmed', changed_at = $3 " \
+                         "WHERE unique_code = $1 AND sub_position_id = $2 AND status = 'close_pending'", [unique_code, sub_position_id, stamp]).cmd_tuples == 1
+        end
+      end
+
       # A read that failed records no event, only that the attempt happened and why it failed.
       def record_failure(unique_code, attempted_at, message)
         @store.with { |db| touch(db, unique_code, attempted_at.utc.iso8601(6), "error", error: message.to_s[0, MAX_ERROR_CHARACTERS]) }
@@ -174,7 +222,7 @@ module ZeroXDA
         @store.with do |db|
           db.exec_params(
             "SELECT id, unique_code, sub_position_id, kind, observed_at, previous_read_at, exchange_opened_at, hidden, instrument, side, " \
-            "leverage, open_price, size, previous_size, margin, mark_price, unrealized_pnl, " \
+            "leverage, open_price, size, previous_size, margin, mark_price, unrealized_pnl, exchange_closed_at, close_price, " \
             "CASE WHEN kind = 'opened' AND exchange_opened_at IS NOT NULL THEN round(EXTRACT(EPOCH FROM observed_at - exchange_opened_at)::numeric, 3) END AS detection_lag_seconds, " \
             "CASE WHEN previous_read_at IS NOT NULL THEN round(EXTRACT(EPOCH FROM observed_at - previous_read_at)::numeric, 3) END AS discovery_gap_seconds " \
             "FROM #{S}.lead_position_events WHERE #{filters.join(' AND ')} ORDER BY id LIMIT $#{values.size}", values
@@ -191,7 +239,8 @@ module ZeroXDA
         @store.with do |db|
           db.exec_params(
             "SELECT unique_code, sub_position_id, status, hidden, instrument, side, leverage, open_price, size, margin, mark_price, " \
-            "unrealized_pnl, exchange_opened_at, first_seen_at, last_seen_at, details_seen_at, disappeared_at, last_event_id, changed_at, " \
+            "unrealized_pnl, exchange_opened_at, first_seen_at, last_seen_at, details_seen_at, disappeared_at, exchange_closed_at, close_price, " \
+            "close_confirmed_at, last_event_id, changed_at, " \
             "round(EXTRACT(EPOCH FROM $4::timestamptz - last_seen_at)::numeric, 3) AS last_seen_age_seconds " \
             "FROM #{S}.lead_position_states WHERE ($1::text IS NULL OR unique_code = $1) AND ($2::text IS NULL OR status = $2) " \
             "ORDER BY unique_code, first_seen_at, sub_position_id::numeric LIMIT $3", [unique_code, status, limit, now.utc.iso8601(6)]
@@ -253,6 +302,7 @@ module ZeroXDA
           "#{STATE_DETAILS.map { |name| "#{name} = COALESCE(EXCLUDED.#{name}, #{S}.lead_position_states.#{name})" }.join(', ')}, " \
           "mark_price = EXCLUDED.mark_price, unrealized_pnl = EXCLUDED.unrealized_pnl, last_seen_at = EXCLUDED.last_seen_at, " \
           "details_seen_at = COALESCE(EXCLUDED.details_seen_at, #{S}.lead_position_states.details_seen_at), disappeared_at = NULL, " \
+          "exchange_closed_at = NULL, close_price = NULL, close_confirmed_at = NULL, " \
           "changed_at = CASE WHEN #{S}.lead_position_states.last_event_id = EXCLUDED.last_event_id THEN #{S}.lead_position_states.changed_at " \
           "ELSE EXCLUDED.changed_at END, last_event_id = EXCLUDED.last_event_id",
           [unique_code, position.fetch("sub_position_id"), hidden ? "t" : "f", position["instrument"], position["side"], position["leverage"],

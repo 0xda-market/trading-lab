@@ -106,7 +106,8 @@ class LeadLossStreakTest < Minitest::Test
       @history_calls << code
       step = @history.fetch(code).shift
       raise step if step.is_a?(Exception)
-      { "positions" => step, "coverage" => { "pagination" => "exhausted" } }
+      closes = step.map { |row| row.slice("sub_position_id", "closed_at_ms", "closed_at").merge("close_price" => row.fetch("close_price", "101.5")) }
+      { "positions" => step, "closes" => closes, "coverage" => { "pagination" => "exhausted" } }
     end
   end
 
@@ -231,6 +232,8 @@ class LeadLossStreakTest < Minitest::Test
       40.times { lab.cycle }
 
       assert(log.any? { |line| line.include?("position 9 is still not in the public closed history") })
+      assert_equal "close_unconfirmed", @watch.positions(unique_code: CODE).first["status"]
+      assert_empty @watch.events(kind: "closed"), "nothing about the close is claimed"
       reads = okx.history_calls.size
       lab.cycle
       assert_equal reads, okx.history_calls.size, "nothing is awaited any more, so no further reads"
@@ -254,14 +257,60 @@ class LeadLossStreakTest < Minitest::Test
     end
   end
 
-  def test_a_trader_nobody_follows_costs_no_history_request
+  def test_a_trader_nobody_follows_has_its_close_confirmed_but_weighs_no_streak
     with_database do
-      okx = ScriptedOkx.new({ CODE => [reading(1), reading, reading] }, { CODE => [] })
+      history = [close(1, "-0.4"), close(2, "-0.1")]
+      okx = ScriptedOkx.new({ CODE => [reading(1), reading, reading, reading] }, { CODE => [history] })
       lab = watcher(okx, [], followed: [])
+      4.times { lab.cycle }
+
+      assert_equal 1, okx.history_calls.size, "one read confirms the close, and nothing is awaited after it"
+      assert_equal 1, @watch.events(unique_code: CODE, kind: "closed").size
+      assert_empty streaks
+    end
+  end
+
+  def test_a_confirmed_close_keeps_okx_close_time_and_price_and_the_state_says_closed
+    with_database do
+      priced = close(1, "0.4", at: T0 + 30)
+      unpriced = close(2, "0.1", at: T0 + 45).merge("close_price" => nil)
+      okx = ScriptedOkx.new({ CODE => [reading(1, 2), reading, reading] }, { CODE => [[priced, unpriced]] })
+      log = []
+      lab = watcher(okx, log, followed: [])
       3.times { lab.cycle }
 
-      assert_empty okx.history_calls
-      assert_equal 1, @watch.events(unique_code: CODE, kind: "disappeared").size
+      closed = @watch.events(unique_code: CODE, kind: "closed")
+      assert_equal %w[1 2], closed.map { |item| item["sub_position_id"] }
+      assert_equal ["101.5", nil], closed.map { |item| item["close_price"] }
+      assert_equal [(T0 + 30), (T0 + 45)].map { |time| time.strftime("%Y-%m-%d %H:%M:%S") }, closed.map { |item| item["exchange_closed_at"][0, 19] }
+      assert_equal ["BTC-USDT-SWAP", "1.0"], closed.first.values_at("instrument", "size"), "a close repeats the last confirmed state"
+      refute_equal closed.first["observed_at"][0, 19], closed.first["exchange_closed_at"][0, 19], "the lab's clock is never the close time"
+      states = @watch.positions(unique_code: CODE).to_h { |item| [item["sub_position_id"], item] }
+      assert_equal [%w[closed 101.5], ["closed", nil]], states.values_at("1", "2").map { |item| item.values_at("status", "close_price") }
+      refute_nil states["1"]["close_confirmed_at"]
+      assert(log.any? { |line| line.include?("CLOSED #{CODE} BTC-USDT-SWAP 1") && line.include?("exit=101.5") })
+      assert(log.any? { |line| line.include?("CLOSED #{CODE} BTC-USDT-SWAP 2") && line.include?("exit=-") })
+    end
+  end
+
+  def test_a_closed_position_listed_again_is_seen_and_open_without_its_close
+    with_database do
+      okx = ScriptedOkx.new({ CODE => [reading(1), reading, reading, reading(1)] }, { CODE => [[close(1, "0.1")]] })
+      watcher(okx, [], followed: []).tap { |lab| 4.times { lab.cycle } }
+      assert_equal %w[baseline disappeared closed seen], @watch.events(unique_code: CODE).map { |item| item["kind"] }
+      state = @watch.positions(unique_code: CODE).first
+      assert_equal ["open", nil, nil, nil], state.values_at("status", "exchange_closed_at", "close_price", "close_confirmed_at")
+    end
+  end
+
+  def test_a_pending_close_survives_a_restart_of_the_watcher
+    with_database do
+      okx = ScriptedOkx.new({ CODE => [reading(1), reading, reading, reading] }, { CODE => [[], [close(1, "0.1")]] })
+      watcher(okx, [], followed: []).tap { |lab| 3.times { lab.cycle } }
+      assert_equal %w[1], @watch.pending_closes(CODE).keys, "the first history read did not list it yet"
+      watcher(okx, [], followed: []).cycle
+      assert_empty @watch.pending_closes(CODE)
+      assert_equal "closed", @watch.positions(unique_code: CODE).first["status"]
     end
   end
 
