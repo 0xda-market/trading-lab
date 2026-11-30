@@ -20,6 +20,8 @@ module ZeroXDA
     # the later part, which that decision never saw, can only veto him: his follower must have earned
     # there too. What the later parts returned to the followers of the selected traders is the
     # screening's own measure of how well its choice carries forward (LeadScreener.holdout).
+    # For that measure to mean anything, nothing after the cut may reach the earlier part: it is
+    # divided off by timestamps, quoted on its own and marked only with bars complete at the cut.
     #
     # A screening still chooses on history, and its candidates come from a leaderboard that lists
     # traders whose last months went well. Whether the choice holds is for the forward scorecard to
@@ -27,7 +29,7 @@ module ZeroXDA
     class LeadScreener
       # Close to what a follower of the watcher really gets: one cycle and the pause after it.
       REPLAY = { "follower_delay_seconds" => 75, "max_positions" => 100 }.freeze
-      # A trader too active to quote 100 positions within the candle budget is replayed on fewer.
+      # A trader whose earlier part is too active to quote within the candle budget is replayed on fewer.
       FALLBACK_POSITIONS = 50
       MIN_COPIED = 20
       # A trader whose positions the fixed stake cannot follow (too many at once) is not screened as
@@ -50,28 +52,37 @@ module ZeroXDA
                    too_active_to_quote unavailable].freeze
       HOLDOUT_REASONS = %w[holdout_too_few holdout_loses].freeze
 
-      # Divides replayed positions in time. The cut is the open time of the first of the latest
-      # HOLDOUT_TENTHS of them. The later part is every position opened at or after the cut. The
-      # earlier part is every position the follower was already out of at the cut: his exit fill, or
-      # the leader's close plus the delay when the market gave no quote. A position he would still
-      # hold at the cut belongs to neither, as the watcher never copies what was open before it
-      # began to look. Pure. Returns each part as [positions, quotes] and the counts.
-      def self.split(positions, quotes, delay_ms)
-        fills = quotes.fetch("quotes")
-        order = positions.each_index.sort_by { |index| [positions[index].fetch("opened_at_ms"), index] }
+      # The longest an exit fill can start after the leader's close plus the delay (see CopyQuotes).
+      FILL_WAIT_MS = CopyQuotes::FILL_MS * CopyQuotes::TOLERANCE_BARS
+
+      # Divides replayed positions in time, by their own timestamps and before any quote is read,
+      # so that who belongs to the earlier part cannot depend on the market after the cut. The cut
+      # is the open time of the first of the latest HOLDOUT_TENTHS of them. The later part is every
+      # position opened at or after the cut. The earlier part is every position the follower was
+      # certainly out of at the cut: the leader's close, the delay and the wait for a fill all end
+      # by then. A position he might still hold at the cut belongs to neither, as the watcher never
+      # copies what was open before it began to look. Pure. Returns the cut, the three groups of
+      # positions and the counts.
+      def self.split(positions, delay_ms)
+        order = positions.each_index.sort_by { |index| [positions[index].fetch("opened_at_ms"), index] }.map { |index| positions[index] }
         held_out = positions.size * HOLDOUT_TENTHS / 10
-        cut = held_out.zero? ? nil : positions[order[-held_out]].fetch("opened_at_ms")
-        later, before = order.partition { |index| cut && positions[index].fetch("opened_at_ms") >= cut }
-        earlier, open = before.partition do |index|
-          cut.nil? || (fills[index] ? fills[index].fetch("exit").first : positions[index].fetch("closed_at_ms") + delay_ms) <= cut
-        end
-        part = lambda do |indexes|
-          [indexes.map { |index| positions[index] },
-           quotes.merge("quotes" => indexes.each_with_index.filter_map { |index, place| fills[index] && [place, fills[index]] }.to_h)]
-        end
-        { "earlier" => part.call(earlier), "later" => part.call(later),
+        cut = held_out.zero? ? nil : order[-held_out].fetch("opened_at_ms")
+        later, before = order.partition { |position| cut && position.fetch("opened_at_ms") >= cut }
+        earlier, open = before.partition { |position| cut.nil? || position.fetch("closed_at_ms") + delay_ms + FILL_WAIT_MS <= cut }
+        { "cut" => cut, "earlier" => earlier, "later" => later, "open" => open,
           "counts" => { "cut_at" => cut && Time.at(Rational(cut, 1000)).utc.iso8601(3), "positions" => positions.size,
                         "selection" => earlier.size, "holdout" => later.size, "open_at_cut" => open.size } }
+      end
+
+      # The earlier part's quotes without the marks of bars still forming at the cut. A wide bar
+      # over a copy's exit can end after the cut, and its high and low would bring prices from
+      # after the cut into the earlier part's drawdown. Pure.
+      def self.known_at(quotes, cut)
+        width = OkxCandles::BARS[quotes["mark_bar"]]
+        return quotes unless cut && width
+        quotes.merge("quotes" => quotes.fetch("quotes").transform_values do |quote|
+          quote.merge("path" => quote.fetch("path").select { |at, *| (at / width + 1) * width <= cut })
+        end)
       end
 
       # Whether a trader passes: the earlier part by the rule of `assess`, and then the later part,
@@ -192,18 +203,29 @@ module ZeroXDA
         base.merge("passed" => false, "reason" => reason, "score" => nil, "metrics" => { "leaderboard" => leaderboard })
       end
 
-      # The window quoted once, then replayed whole and as its two parts, each from the same starting
-      # cash and at the same quotes. Returns what `judge` takes.
+      # The window divided first, then quoted in two requests that share nothing: the earlier part on
+      # its own, and everything else. Which bars mark the earlier part, and whether the window has to
+      # shrink, is therefore settled by the earlier part alone; positions after the cut cannot
+      # coarsen its marks or move its cut. When the rest does not fit the candle budget the trader
+      # is not judged at all, rather than judged on another window. Each part is replayed from the
+      # same starting cash. Returns what `judge` takes.
       def replay(code)
         history = @leaders.position_history(code).fetch("positions")
         [REPLAY, REPLAY.merge("max_positions" => FALLBACK_POSITIONS)].each_with_index do |options, attempt|
           replay = CopyReplay.new(options)
-          positions = replay.select(history)
-          quotes = @quotes.call(positions, replay.delay_ms)
-          parts = self.class.split(positions, quotes, replay.delay_ms)
-          return [replay.call(positions, quotes), replay.call(*parts.fetch("earlier")), replay.call(*parts.fetch("later")), parts.fetch("counts")]
-        rescue ArgumentError => error
-          raise unless error.message.include?("too many positions to quote") && attempt.zero?
+          parts = self.class.split(replay.select(history), replay.delay_ms)
+          earlier, later, open = parts.values_at("earlier", "later", "open")
+          selection = begin
+            @quotes.call(earlier, replay.delay_ms)
+          rescue ArgumentError => error
+            raise unless error.message.include?("too many positions to quote") && attempt.zero?
+            next
+          end
+          rest = @quotes.call(later + open, replay.delay_ms)
+          held_out = rest.merge("quotes" => rest.fetch("quotes").select { |place, _| place < later.size })
+          whole = selection.merge("quotes" => selection.fetch("quotes").merge(rest.fetch("quotes").transform_keys { |place| place + earlier.size }))
+          return [replay.call(earlier + later + open, whole), replay.call(earlier, self.class.known_at(selection, parts.fetch("cut"))),
+                  replay.call(later, held_out), parts.fetch("counts")]
         end
       end
     end

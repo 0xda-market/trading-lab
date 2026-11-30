@@ -9,6 +9,7 @@ require_relative "../lib/zero_x_da/trading_lab/lead_screener"
 require_relative "../lib/zero_x_da/trading_lab/lead_screen_store"
 require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
 require_relative "../lib/zero_x_da/trading_lab/http_app"
+require_relative "support/fake_candles"
 
 # The rule needs no database; recording, the watcher's use of a screening and the HTTP view run
 # against a real PostgreSQL named by TRADING_LAB_TEST_DATABASE_URL (it drops and rebuilds the
@@ -56,31 +57,38 @@ class LeadScreenerTest < Minitest::Test
   def test_the_window_is_divided_in_time_and_a_copy_still_held_at_the_cut_is_in_neither_part
     positions = history(10, move: 1, days: 10)
     cut = positions[7]["opened_at_ms"]
-    positions[3]["closed_at_ms"] = cut - 76_000    # the follower's exit is filled exactly at the cut
+    positions[3]["closed_at_ms"] = cut - 375_000   # the delay and the longest wait for a fill end exactly at the cut
+    positions[4]["closed_at_ms"] = cut - 374_999   # a millisecond later his exit could be filled after the cut
     positions[5]["closed_at_ms"] = cut + 3_600_000 # the leader still holds it at the cut
     positions[6]["closed_at_ms"] = cut - 30_000    # the leader is out, the follower not yet
-    quotes = FakeQuotes.new.call(positions, 75_000)
-    quotes["quotes"].delete(4)                     # no market quote: placed by the leader's close plus the delay
-    parts = Screener.split(positions, quotes, 75_000)
+    parts = Screener.split(positions, 75_000)
 
-    assert_equal({ "cut_at" => Time.at(cut / 1000).utc.iso8601(3), "positions" => 10, "selection" => 5, "holdout" => 3, "open_at_cut" => 2 }, parts["counts"])
-    earlier, earlier_quotes = parts["earlier"]
-    later, later_quotes = parts["later"]
-    assert_equal [%w[1 2 3 4 5], %w[8 9 10]], [earlier, later].map { |part| part.map { |row| row["sub_position_id"] } }
-    assert_equal [[0, 1, 2, 3], [0, 1, 2]], [earlier_quotes, later_quotes].map { |part| part["quotes"].keys }
-    assert_equal cut + 76_000, later_quotes["quotes"][0]["entry"].first, "each position keeps its own quote in its part"
-    assert(earlier_quotes["quotes"].values.all? { |quote| quote["exit"].first <= cut }, "nothing the selection reads is filled after the cut")
-    assert(later.all? { |row| row["opened_at_ms"] >= cut }, "nothing held out was opened before the cut")
-    none = Screener.split(positions.first(3), FakeQuotes.new.call(positions.first(3), 75_000), 75_000)
+    assert_equal({ "cut_at" => Time.at(cut / 1000).utc.iso8601(3), "positions" => 10, "selection" => 4, "holdout" => 3, "open_at_cut" => 3 }, parts["counts"])
+    assert_equal [cut, %w[1 2 3 4], %w[8 9 10], %w[5 6 7]],
+                 [parts["cut"]] + parts.values_at("earlier", "later", "open").map { |part| part.map { |row| row["sub_position_id"] } }
+    assert(parts["later"].all? { |row| row["opened_at_ms"] >= cut }, "nothing held out was opened before the cut")
+    none = Screener.split(positions.first(3), 75_000)
     assert_equal [nil, 3, 0, 0], none["counts"].values_at("cut_at", "selection", "holdout", "open_at_cut"), "too few positions to hold any out"
+  end
+
+  def test_marks_of_bars_still_forming_at_the_cut_are_dropped_from_the_earlier_part
+    hour = 3_600_000
+    quotes = { "mark_bar" => "1H", "requests" => 2, "quotes" => { 0 => { "path" => [[10 * hour + 60_000, "9", "8", "8.5"], [11 * hour, "9", "8", "8.5"], [12 * hour, "20", "1", nil]] } } }
+    assert_equal [10 * hour + 60_000, 11 * hour], Screener.known_at(quotes, 12 * hour + 1)["quotes"][0]["path"].map(&:first), "the bar from 12:00 ends after a cut at 12:00:00.001"
+    assert_equal 3, Screener.known_at(quotes, 13 * hour)["quotes"][0]["path"].size, "a bar that ends at the cut is known at the cut"
+    assert_equal 1, Screener.known_at(quotes, 11 * hour + 1)["quotes"][0]["path"].size, "a first bar stamped at the entry is still judged by when it ends"
+    assert_same quotes, Screener.known_at(quotes, nil)
+    assert_equal 3, quotes["quotes"][0]["path"].size, "the quotes the whole window is replayed on are left as they were"
   end
 
   # The window replayed whole and as its two parts, as a screening does it.
   def replayed(positions)
     replay = Lab::CopyReplay.new(Screener::REPLAY)
-    quotes = FakeQuotes.new.call(positions, replay.delay_ms)
-    parts = Screener.split(positions, quotes, replay.delay_ms)
-    [replay.call(positions, quotes), replay.call(*parts["earlier"]), replay.call(*parts["later"]), parts["counts"]]
+    parts = Screener.split(positions, replay.delay_ms)
+    earlier, later, open = parts.values_at("earlier", "later", "open")
+    quotes = FakeQuotes.new
+    [replay.call(earlier + later + open, quotes.call(earlier + later + open, replay.delay_ms)), replay.call(earlier, quotes.call(earlier, replay.delay_ms)),
+     replay.call(later, quotes.call(later, replay.delay_ms)), parts["counts"]]
   end
 
   def test_the_earlier_part_selects_and_ranks_and_the_later_part_can_only_veto
@@ -121,6 +129,100 @@ class LeadScreenerTest < Minitest::Test
                  "a trader with too few later copies is counted, not averaged")
     assert_nil Screener.holdout([{ "passed" => true, "reason" => nil, "metrics" => { "follower_return" => "0.1" } }]), "a screening kept before parts were"
     assert_nil Screener.holdout([{ "passed" => false, "reason" => "unavailable", "metrics" => {} }])
+  end
+
+  # --- nothing after the cut reaches the earlier part ----------------------------------------------
+
+  MINUTE = 60_000
+  BASE = 1_761_984_000_000 # a 4H bar boundary
+  CUT = BASE + (28 * 480 + 30) * MINUTE
+  OTHERS = %w[ETH SOL XRP DOGE ADA LINK AVAX DOT LTC BCH TRX UNI].map { |coin| "#{coin}-USDT-SWAP" }.freeze
+
+  # OKX candles scripted per instrument; one that is not scripted stays at 100.
+  class Market
+    def initialize(scripts) = @scripts = scripts.transform_values { |prices| FakeCandles.new(prices) }
+
+    def range(instrument, *rest) = (@scripts[instrument] ||= FakeCandles.new({ 0 => "100" })).range(instrument, *rest)
+  end
+
+  def placed(id, instrument, side, opened, closed, close_price)
+    { "sub_position_id" => id.to_s, "instrument" => instrument, "side" => side, "open_price" => "100", "close_price" => close_price,
+      "opened_at_ms" => opened, "closed_at_ms" => closed,
+      "opened_at" => Time.at(Rational(opened, 1000)).utc.iso8601(3), "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3) }
+  end
+
+  # 28 one-hour BTC shorts, eight hours apart and all out long before CUT, with the prices that make
+  # the follower earn 2% on each. With `spike`, the price more than doubles for the three minutes
+  # before each entry: no one-minute mark of the copy sees it, every wider bar over the entry does.
+  def earlier_shorts(spike:)
+    prices = { 0 => "100" }
+    positions = (0...28).map do |index|
+      opened = BASE + (index * 480 + 30) * MINUTE
+      prices.merge!(opened - 2 * MINUTE => "250", opened + MINUTE => "100") if spike
+      prices.merge!(opened + 30 * MINUTE => "98", opened + 90 * MINUTE => "100")
+      placed(index + 1, "BTC-USDT-SWAP", "short", opened, opened + 60 * MINUTE, "98")
+    end
+    [positions, prices]
+  end
+
+  # 12 longs from CUT on, eight hours apart, each on the next of `instruments` and held `hold` minutes.
+  def later_longs(instruments, hold:)
+    (0...12).map { |index| placed(29 + index, instruments[index % instruments.size], "long", CUT + index * 480 * MINUTE, CUT + (index * 480 + hold) * MINUTE, "102") }
+  end
+
+  def screened(history, scripts, **limits)
+    code = codes(1).first
+    quotes = Lab::CopyQuotes.new(candles: Market.new(scripts), **limits)
+    screener(FakeLeaders.new([trader(code)], code => history), quotes).call(candidates: 1)["results"].first
+  end
+
+  # One earlier part, screened with three different continuations after the cut.
+  def continuations
+    earlier, btc = earlier_shorts(spike: true)
+    rising = (0...12).to_h { |index| [CUT + (index * 480 + 30) * MINUTE, "102"] }.merge((0...12).to_h { |index| [CUT + (index * 480 + 90) * MINUTE, "100"] })
+    crash = OTHERS.to_h { |instrument| [instrument, { 0 => "100", CUT + 1440 * MINUTE => "70" }] }
+    spiking = btc.merge(CUT + MINUTE => "400", CUT + 10 * MINUTE => "100")
+    {
+      # As quiet as the earlier part: even quoted as one window, everything gets one-minute marks.
+      calm: screened(earlier + later_longs(["BTC-USDT-SWAP"], hold: 60), { "BTC-USDT-SWAP" => btc.merge(rising) }, max_requests: 100),
+      # Twelve other instruments, held twelve days and losing, while BTC spikes right after the cut:
+      # quoted as one window with these, the earlier part would get 4H marks.
+      spans: screened(earlier + later_longs(OTHERS, hold: 12 * 1440), crash.merge("BTC-USDT-SWAP" => spiking), max_requests: 100),
+      # Held thirty days: quoted as one window with these, nothing would fit the request budget.
+      pressure: screened(earlier + later_longs(OTHERS, hold: 30 * 1440), crash.merge("BTC-USDT-SWAP" => spiking), max_requests: 100)
+    }
+  end
+
+  def test_later_instruments_spans_prices_and_budget_pressure_never_move_the_earlier_part
+    results = continuations
+    selection = results.transform_values { |item| item.dig("metrics", "selection") }
+    assert_equal [28, 0], selection[:calm].values_at("copied", "rejected")
+    assert_operator BigDecimal(selection[:calm]["max_drawdown"]), :<, BigDecimal("0.001"), "one-minute marks: no copy sees the spike before its entry"
+    assert_operator BigDecimal(selection[:calm]["follower_return"]), :>, 0
+    assert_equal [selection[:calm]] * 3, selection.values, "the earlier part's metrics are the same whatever came after the cut"
+    assert_equal [results[:calm]["score"]] * 3, results.values.map { |item| item["score"] }, "and so is the score that ranks the trader"
+    assert_equal [[28, 12, 0]] * 3, results.values.map { |item| item.dig("metrics", "split").values_at("selection", "holdout", "open_at_cut") }
+    assert_equal [true, nil], results[:calm].values_at("passed", "reason")
+    assert_equal [%w[holdout_too_few holdout_loses]] * 2, [results[:spans], results[:pressure]].map { |item| [item["reason"]] | %w[holdout_too_few holdout_loses] },
+                 "what came after the cut can only veto"
+  end
+
+  def test_a_bar_that_ends_after_the_cut_never_marks_the_earlier_part
+    earlier, btc = earlier_shorts(spike: false)
+    # The last earlier copy is entered 68 minutes before the cut and left 8 minutes before it. The
+    # marks are hourly, so the bar of its exit runs half an hour past the cut.
+    earlier[-1] = placed(28, "BTC-USDT-SWAP", "short", CUT - 70 * MINUTE, CUT - 10 * MINUTE, "98")
+    btc = btc.merge(CUT - 60 * MINUTE => "110", CUT - 55 * MINUTE => "98")
+    history = earlier + later_longs(["BTC-USDT-SWAP"], hold: 120)
+    quiet = screened(history, { "BTC-USDT-SWAP" => btc }, max_marks: 100)
+    # Five minutes after the cut the price quadruples: marked at that bar, the short would be wiped out.
+    spiked = screened(history, { "BTC-USDT-SWAP" => btc.merge(CUT + 5 * MINUTE => "400", CUT + 10 * MINUTE => "100") }, max_marks: 100)
+
+    assert_equal quiet.dig("metrics", "selection"), spiked.dig("metrics", "selection")
+    assert_equal quiet["score"], spiked["score"]
+    assert_equal 28, quiet.dig("metrics", "selection", "copied")
+    assert_operator BigDecimal(quiet.dig("metrics", "selection", "max_drawdown")), :>, BigDecimal("0.009"), "a bar that ended before the cut still marks the copy"
+    assert_operator BigDecimal(quiet.dig("metrics", "selection", "follower_return")), :>, 0
   end
 
   # --- the run, with OKX scripted -----------------------------------------------------------------
@@ -223,18 +325,26 @@ class LeadScreenerTest < Minitest::Test
     a, b, c = codes(3)
     leaders = FakeLeaders.new([trader(a), trader(b), trader(c)],
                               a => history(100, move: 2, days: 40), b => Lab::OkxLeadTraders::Error.new("OKX responded with HTTP 502"), c => history(40, move: 1))
-    quotes = FakeQuotes.new(over_budget: [100])
+    quotes = FakeQuotes.new(over_budget: [70])
     log = []
     screening = screener(leaders, quotes, log).call(candidates: 3)
 
     by_code = screening["results"].to_h { |item| [item["unique_code"], item] }
     assert_equal [true, 50], [by_code[a]["passed"], by_code[a].dig("metrics", "copied")]
-    assert_equal [100, 50, 40], quotes.sizes, "each window is quoted once, however many parts it is replayed in"
+    assert_equal [70, 35, 15, 28, 12], quotes.sizes, "the earlier part is quoted on its own and alone decides that the window shrinks"
     assert_equal [false, "unavailable"], by_code[b].values_at("passed", "reason")
     assert by_code[c]["passed"]
     assert(log.any? { |line| line.include?(b) && line.include?("unavailable") })
-    never = screener(FakeLeaders.new([trader(a)], a => history(100, move: 2)), FakeQuotes.new(over_budget: [100, 50])).call(candidates: 1)
+    never = screener(FakeLeaders.new([trader(a)], a => history(100, move: 2)), FakeQuotes.new(over_budget: [70, 35])).call(candidates: 1)
     assert_equal "too_active_to_quote", never["results"].first["reason"]
+  end
+
+  def test_a_later_part_too_active_to_quote_leaves_the_trader_unjudged_and_never_moves_the_cut
+    a = codes(1).first
+    quotes = FakeQuotes.new(over_budget: [30])
+    screening = screener(FakeLeaders.new([trader(a)], a => history(100, move: 2, days: 40)), quotes).call(candidates: 1)
+    assert_equal [false, "too_active_to_quote", nil], screening["results"].first.values_at("passed", "reason", "rank")
+    assert_equal [70, 30], quotes.sizes, "no second window: its cut would have been chosen by positions after the first one"
   end
 
   def test_a_stop_ends_the_screening_between_traders
