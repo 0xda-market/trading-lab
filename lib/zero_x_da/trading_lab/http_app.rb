@@ -18,6 +18,7 @@ require_relative "lead_watch_notifications"
 require_relative "prism_watch"
 require_relative "okx_quotes"
 require_relative "lead_screen_store"
+require_relative "paper_bank"
 require_relative "deploy_environment"
 
 module ZeroXDA
@@ -41,6 +42,7 @@ module ZeroXDA
       WATCH_STATUS_PATH = "/v1/watch/leaders/status"
       WATCH_POSITIONS_PATH = "/v1/watch/leaders/positions"
       SCREEN_PATH = "/v1/screen/leaders"
+      BANK_PATH = "/v1/paper/bank"
       WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
@@ -85,7 +87,7 @@ module ZeroXDA
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
-                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
+                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code || scorecard_code || decision_id
@@ -101,6 +103,7 @@ module ZeroXDA
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
         return market_quote(env["QUERY_STRING"].to_s) if route.last == MARKET_QUOTE_PATH
         return screening(env["QUERY_STRING"].to_s) if route.last == SCREEN_PATH
+        return paper_bank(env["QUERY_STRING"].to_s) if route.last == BANK_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
         return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH, WATCH_POSITIONS_PATH].include?(route.last)
         return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
@@ -305,6 +308,14 @@ module ZeroXDA
         raise ResearchStore::Unavailable, "no store" unless @store
         raise ArgumentError, "no query parameters are accepted" unless raw_query.empty?
         reply(200, status: "ok", data: LeadWatchStore.new(@store).scorecard(code))
+      end
+
+      # The paper bank that follows the screener's choice, computed now from the watcher's evidence.
+      def paper_bank(raw_query)
+        raise ResearchStore::Unavailable, "no store" unless @store
+        raise ArgumentError, "no query parameters are accepted" unless raw_query.empty?
+        bank = PaperBankStore.new(@store).bank
+        bank ? reply(200, status: "ok", data: bank) : reply(404, error: "paper_bank_not_found")
       end
 
       # The latest screening of lead traders: who would have paid a follower, best first.
