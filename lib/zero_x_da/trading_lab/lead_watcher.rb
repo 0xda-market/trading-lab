@@ -127,6 +127,7 @@ module ZeroXDA
         confirmed = waiting.keys.select { |id| closes.key?(id) }
         confirmed.each do |id|
           event = @store.confirm_close(code, closes.fetch(id), now)
+          quote(code, [event]) if event
           @log.call("lead watcher: CLOSED #{code} #{event['instrument'] || 'hidden'} #{id} at=#{event['exchange_closed_at']} exit=#{event['close_price'] || '-'}") if event
         end
         (waiting.keys - confirmed).each do |id|
@@ -147,7 +148,7 @@ module ZeroXDA
       # The price a follower acting on an opening or a disappearance could have had: the contract's
       # OKX quote right after the event. A quote that fails is kept as unavailable; failing to keep it
       # at all is logged and never counts as a failed read of the trader.
-      QUOTED = %w[opened disappeared].freeze
+      QUOTED = %w[opened disappeared closed].freeze
 
       def quote(code, events)
         return unless @quotes
