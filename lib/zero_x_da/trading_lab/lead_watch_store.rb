@@ -6,6 +6,7 @@ require "bigdecimal"
 require "time"
 require_relative "research_store"
 require_relative "lead_watch_notifications"
+require_relative "lead_trader_score"
 
 module ZeroXDA
   module TradingLab
@@ -111,6 +112,7 @@ module ZeroXDA
               row = kind == "disappeared" ? gone_row(latest.fetch(subject["sub_position_id"])) : position_row(subject)
               row.merge("unique_code" => unique_code, "kind" => kind, "observed_at" => at, "previous_read_at" => previous).tap do |values|
                 id = insert(db, values)
+                values["id"] = id
                 event_ids[values.fetch("sub_position_id")] = id
                 mark_gone(db, unique_code, values.fetch("sub_position_id"), at, id) if kind == "disappeared"
                 # An opening and its notifications commit together, or neither does.
@@ -144,6 +146,35 @@ module ZeroXDA
             )
           end
         end
+      end
+
+      # Keeps the quote of each event's contract as read right after the event: `quotes` maps an
+      # event id to [instrument, quote] where quote is an OkxQuotes answer. `fallback_at` stands for
+      # the fetch time of a quote OKX could not be asked for. An event already quoted keeps its quote.
+      def record_quotes(quotes, fallback_at:)
+        return 0 if quotes.empty?
+        @store.with do |db|
+          quotes.sum do |event_id, (instrument, quote)|
+            db.exec_params(
+              "INSERT INTO #{S}.lead_event_quotes (event_id, instrument, status, reason, last, bid, ask, exchange_updated_at, fetched_at) " \
+              "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (event_id) DO NOTHING",
+              [event_id, instrument, quote.fetch("status"), quote["reason"]&.slice(0, 40), quote["last"], quote["bid"], quote["ask"],
+               quote["exchange_updated_at"], quote["fetched_at"] || fallback_at.utc.iso8601(6)]
+            ).cmd_tuples
+          end
+        end
+      end
+
+      # How successful following `unique_code` has been (LeadTraderScore over the trades the lab saw
+      # open live and OKX confirmed closed), with the trader's stakes open right now.
+      def scorecard(unique_code)
+        trades, open = @store.with do |db|
+          [db.exec_params(TRADES_SQL, [unique_code]).map { |row| trade(row) },
+           db.exec_params("SELECT sub_position_id, hidden, instrument, side, leverage, open_price, size, margin, mark_price, unrealized_pnl, " \
+                          "exchange_opened_at, last_seen_at FROM #{S}.lead_position_states WHERE unique_code = $1 AND status = 'open' " \
+                          "ORDER BY first_seen_at, sub_position_id::numeric", [unique_code]).to_a]
+        end
+        { "unique_code" => unique_code }.merge(LeadTraderScore.score(trades)).merge("open_positions" => open)
       end
 
       # Positions of `unique_code` gone from its reads whose close is not confirmed yet, with the
@@ -278,7 +309,36 @@ module ZeroXDA
         end
       end
 
+      # A trade is a position the lab saw open live (an `opened` event, not a baseline) whose close
+      # OKX confirmed. Its stake and prices are the last confirmed state; the entry quote is the one
+      # taken at the opening and the exit quote the one taken at its latest disappearance.
+      TRADES_SQL = <<~SQL
+        SELECT s.sub_position_id, s.instrument, s.side, s.leverage, s.margin, s.size, s.open_price, s.close_price,
+               s.exchange_opened_at, s.exchange_closed_at, o.observed_at AS entry_observed_at, d.observed_at AS exit_observed_at,
+               EXISTS (SELECT 1 FROM #{S}.lead_position_events u WHERE u.unique_code = s.unique_code
+                       AND u.sub_position_id = s.sub_position_id AND u.kind = 'updated') AS resized,
+               eq.status AS entry_status, eq.bid AS entry_bid, eq.ask AS entry_ask, eq.last AS entry_last,
+               xq.status AS exit_status, xq.bid AS exit_bid, xq.ask AS exit_ask, xq.last AS exit_last
+        FROM #{S}.lead_position_states s
+        JOIN #{S}.lead_position_events o ON o.unique_code = s.unique_code AND o.sub_position_id = s.sub_position_id AND o.kind = 'opened'
+        LEFT JOIN #{S}.lead_event_quotes eq ON eq.event_id = o.id
+        LEFT JOIN LATERAL (SELECT id, observed_at FROM #{S}.lead_position_events g WHERE g.unique_code = s.unique_code
+                           AND g.sub_position_id = s.sub_position_id AND g.kind = 'disappeared' ORDER BY id DESC LIMIT 1) d ON true
+        LEFT JOIN #{S}.lead_event_quotes xq ON xq.event_id = d.id
+        WHERE s.unique_code = $1 AND s.status = 'closed'
+        ORDER BY s.exchange_closed_at, s.sub_position_id::numeric
+      SQL
+
       private
+
+      def trade(row)
+        quote = lambda do |prefix|
+          next nil unless row["#{prefix}_status"]
+          { "status" => row["#{prefix}_status"], "bid" => row["#{prefix}_bid"], "ask" => row["#{prefix}_ask"], "last" => row["#{prefix}_last"] }
+        end
+        row.reject { |key, _| key.start_with?("entry_", "exit_") && !key.end_with?("_observed_at") }
+           .merge("resized" => row["resized"] == "t", "entry_quote" => quote.call("entry"), "exit_quote" => quote.call("exit"))
+      end
 
       def position_row(position)
         {

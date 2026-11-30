@@ -6,6 +6,7 @@ require_relative "okx_lead_traders"
 require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
 require_relative "lead_loss_streak"
+require_relative "okx_quotes"
 
 module ZeroXDA
   module TradingLab
@@ -27,7 +28,7 @@ module ZeroXDA
 
       # `subscribed` returns the traders people subscribed to; they are watched after the
       # configured `leaders`, with the configured and subscribed sets bounded independently.
-      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] },
+      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil,
                      clock: -> { Time.now.utc }, sleeper: ->(seconds) { sleep(seconds) }, stop: -> { false }, log: ->(line) { warn(line) })
         @leaders = leaders.map(&:to_s)
         unless (1..MAX_LEADERS).cover?(@leaders.size) && @leaders.uniq.size == @leaders.size && @leaders.all? { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
@@ -37,6 +38,7 @@ module ZeroXDA
         @store = store
         @subscribed = subscribed
         @okx = okx
+        @quotes = quotes
         @interval = interval_seconds
         @clock = clock
         @sleeper = sleeper
@@ -72,6 +74,7 @@ module ZeroXDA
             end
             events = @store.observe(code, read.fetch("positions"), observed_at, complete: read.fetch("complete"), misses: @misses[code])
             report(code, events)
+            quote(code, events)
           end
           check_closes(code, followed: followed.include?(code))
         end
@@ -125,6 +128,22 @@ module ZeroXDA
         @log.call("lead watcher: #{code} LOSING STREAK #{streak.fetch('losses')} queued=#{queued}")
       rescue *RETRYABLE => error
         @log.call("lead watcher: #{code}: closed history unavailable, will retry: #{error.message}")
+      end
+
+      # The price a follower acting on an opening or a disappearance could have had: the contract's
+      # OKX quote right after the event. A quote that fails is kept as unavailable; failing to keep it
+      # at all is logged and never counts as a failed read of the trader.
+      QUOTED = %w[opened disappeared].freeze
+
+      def quote(code, events)
+        return unless @quotes
+        wanted = events.select { |event| QUOTED.include?(event.fetch("kind")) && event["instrument"] }
+        return if wanted.empty?
+        quotes = @quotes.quotes(wanted.map { |event| event.fetch("instrument") })
+        @store.record_quotes(wanted.to_h { |event| [event.fetch("id"), [event.fetch("instrument"), quotes.fetch(event.fetch("instrument"))]] },
+                             fallback_at: @clock.call)
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: #{code}: quotes not kept: #{error.message}")
       end
 
       def report(code, events)

@@ -57,6 +57,7 @@ jobs:
           bundle exec ruby -Itest test/lead_watch_test.rb
           bundle exec ruby -Itest test/lead_watch_notifications_test.rb
           bundle exec ruby -Itest test/lead_loss_streak_test.rb
+          bundle exec ruby -Itest test/lead_trader_score_test.rb
           bundle exec ruby -Itest test/advice_rating_test.rb
           bundle exec ruby -Itest test/deploy_environment_test.rb
       - name: Offline replay smoke
