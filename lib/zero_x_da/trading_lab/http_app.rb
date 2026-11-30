@@ -357,11 +357,22 @@ module ZeroXDA
       def watch_prism(path, env)
         query = env["QUERY_STRING"].to_s
         return reply(414, error: "query_too_long") if query.bytesize > MAX_QUERY_BYTES
-        limit = watch_limit(query)
         if path == PRISM_NOTIFICATIONS_PATH
-          return reply(200, status: "ok", data: { "notifications" => prism_watch.pending(limit: limit) })
+          limit, schema = prism_feed_query(query)
+          return reply(200, status: "ok", data: { "notifications" => prism_watch.pending(limit: limit, schema: schema) })
         end
+        limit = watch_limit(query)
         reply(200, status: "ok", data: { "decisions" => prism_watch.journal(owner: env["HTTP_X_TRADING_WATCH_OWNER"], limit: limit) })
+      end
+
+      # `limit` and, to ask for the schema 2 feed, `schema=2` (the default is the original feed).
+      def prism_feed_query(raw_query)
+        pairs = URI.decode_www_form(raw_query)
+        query = pairs.to_h
+        raise ArgumentError, "unknown or duplicate query parameter" unless pairs.size == query.size && (query.keys - %w[limit schema]).empty?
+        schema = query.fetch("schema", "1")
+        raise ArgumentError, "schema must be 1 or 2" unless %w[1 2].include?(schema)
+        [query.key?("limit") ? whole(query["limit"], "limit") : LeadWatchNotifications::MAX_BATCH, Integer(schema, 10)]
       end
 
       def watch_decision(env, id, document)
@@ -380,7 +391,7 @@ module ZeroXDA
 
       def watch_acknowledge(document, opening:)
         raise ArgumentError, "body must be {\"acks\": [...]}" unless document.is_a?(Hash) && document.keys == ["acks"]
-        reply(200, status: "ok", data: { "recorded" => watch_notifications_store.acknowledge(document["acks"], opening: opening) })
+        reply(200, status: "ok", data: { "recorded" => watch_notifications_store.acknowledge(document["acks"], **(opening ? { kinds: LeadWatchNotifications::PRISM_KINDS } : { opening: false })) })
       end
 
       def watch_notifications_store

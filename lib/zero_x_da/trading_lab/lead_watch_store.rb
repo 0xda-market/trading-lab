@@ -169,12 +169,17 @@ module ZeroXDA
       # open live and OKX confirmed closed), with the trader's stakes open right now.
       def scorecard(unique_code)
         trades, open = @store.with do |db|
-          [db.exec_params(TRADES_SQL, [unique_code]).map { |row| trade(row) },
+          [trades(db, unique_code),
            db.exec_params("SELECT sub_position_id, hidden, instrument, side, leverage, open_price, size, margin, mark_price, unrealized_pnl, " \
                           "exchange_opened_at, last_seen_at FROM #{S}.lead_position_states WHERE unique_code = $1 AND status = 'open' " \
                           "ORDER BY first_seen_at, sub_position_id::numeric", [unique_code]).to_a]
         end
         { "unique_code" => unique_code }.merge(LeadTraderScore.score(trades)).merge("open_positions" => open)
+      end
+
+      # The compact verdict of `unique_code` for a notification (see LeadTraderScore.summary).
+      def record_summary(unique_code)
+        @store.with { |db| LeadTraderScore.summary(LeadTraderScore.score(trades(db, unique_code))) }
       end
 
       # Positions of `unique_code` gone from its reads whose close is not confirmed yet, with the
@@ -210,9 +215,19 @@ module ZeroXDA
               "last_event_id = $6, changed_at = $5 WHERE unique_code = $1 AND sub_position_id = $2",
               [unique_code, id, values["exchange_closed_at"], values["close_price"], stamp, event_id]
             )
+            queue_close(db, unique_code, values.merge("id" => event_id, "leverage" => state["leverage"], "margin" => state["margin"], "size" => state["size"],
+                                                      "open_price" => state["open_price"]), at.utc)
             values.merge("id" => event_id)
           end
         end
+      end
+
+      # A confirmed close is told to the trader's subscribers when it is recent and readable.
+      def queue_close(db, unique_code, values, observed_at)
+        eligible, = LeadWatchNotifications.closing_eligible(values, observed_at: observed_at)
+        return 0 unless eligible
+        LeadWatchNotifications.queue(db, kind: "closed", unique_code: unique_code, dedupe_key: "closed:#{values.fetch('id')}", at: observed_at,
+                                         event_id: values.fetch("id"), to: :subscribers, payload: close_payload(db, unique_code, values, observed_at))
       end
 
       # The closed history never listed a pending position in time: nothing about its close is
@@ -312,6 +327,10 @@ module ZeroXDA
       # A trade is a position the lab saw open live (an `opened` event, not a baseline) whose close
       # OKX confirmed. Its stake and prices are the last confirmed state; the entry quote is the one
       # taken at the opening and the exit quote the one taken at its latest disappearance.
+      def self.trades_sql(single: false)
+        TRADES_SQL.sub("WHERE s.unique_code = $1 AND s.status = 'closed'", "WHERE s.unique_code = $1 AND s.status = 'closed'#{single ? ' AND s.sub_position_id = $2' : ''}")
+      end
+
       TRADES_SQL = <<~SQL
         SELECT s.sub_position_id, s.instrument, s.side, s.leverage, s.margin, s.size, s.open_price, s.close_price,
                s.exchange_opened_at, s.exchange_closed_at, o.observed_at AS entry_observed_at, d.observed_at AS exit_observed_at,
@@ -330,6 +349,40 @@ module ZeroXDA
       SQL
 
       private
+
+      # Closed trades of `unique_code` (or of one position) as LeadTraderScore reads them.
+      def trades(db, unique_code, sub_position_id = nil)
+        sql = self.class.trades_sql(single: !sub_position_id.nil?)
+        db.exec_params(sql, [unique_code, sub_position_id].compact).map { |row| trade(row) }
+      end
+
+      # What a close notification says: the trader's result, what a follower would have had, and
+      # the trader's record including this close. Built in the transaction that confirms the close.
+      def close_payload(db, unique_code, values, observed_at)
+        one = LeadTraderScore.score(trades(db, unique_code, values.fetch("sub_position_id")), min_trades: 1)["recent_trades"].first || {}
+        record = LeadTraderScore.summary(LeadTraderScore.score(trades(db, unique_code)))
+        opened = values["exchange_opened_at"]
+        closed = values.fetch("exchange_closed_at")
+        leverage = values["leverage"]
+        leader = LeadTraderScore.outcome(values.slice("side", "open_price", "close_price"), BigDecimal("0"))["leader_return"]
+        {
+          "schema_version" => "trading-lab.lead-close.v1", "venue" => "OKX", "trader_code" => unique_code,
+          "instrument" => values["instrument"], "side" => values["side"],
+          "stake" => { "leverage" => decimal_text(leverage), "margin" => decimal_text(values["margin"]), "size" => decimal_text(values["size"]),
+                       "open_price" => decimal_text(values["open_price"]) },
+          "close_price" => decimal_text(values["close_price"]), "exchange_opened_at" => opened && Time.parse(opened.to_s).utc.iso8601(3),
+          "exchange_closed_at" => Time.parse(closed.to_s).utc.iso8601(3), "observed_at" => observed_at.utc.iso8601(6),
+          "held_seconds" => opened && format("%.0f", Time.parse(closed.to_s) - Time.parse(opened.to_s)),
+          "trader_return" => leader, "trader_return_levered" => leader && leverage && decimal_text(BigDecimal(leader) * BigDecimal(leverage.to_s), 6),
+          "follower_return" => one["follower_return"], "follower_unmeasured_reason" => one["unmeasured_reason"] || (one.empty? ? "not_seen_opening" : nil), "trader_record" => record
+        }
+      end
+
+      def decimal_text(value, digits = nil)
+        return nil if value.nil?
+        number = BigDecimal(value.to_s)
+        (digits ? number.round(digits) : number).to_s("F")
+      end
 
       def trade(row)
         quote = lambda do |prefix|

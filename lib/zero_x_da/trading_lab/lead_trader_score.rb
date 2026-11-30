@@ -71,6 +71,15 @@ module ZeroXDA
         }
       end
 
+      # What a person is told about the trader next to a notification: the verdict and the numbers
+      # it rests on, nothing per trade.
+      def summary(score)
+        follower = score.fetch("follower")
+        { "verdict" => score.fetch("verdict"), "trades_measured" => score.fetch("trades_measured"),
+          "min_trades" => score.dig("method", "min_trades"), "hit_rate" => follower["hit_rate"],
+          "hit_rate_lower_bound" => follower["hit_rate_lower_bound"], "average_return" => follower["average_return"] }
+      end
+
       def outcome(trade, fee)
         direction = { "long" => 1, "short" => -1 }[trade["side"]]
         leader = if direction && positive?(trade["open_price"]) && positive?(trade["close_price"])
