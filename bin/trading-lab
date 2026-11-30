@@ -138,6 +138,7 @@ def watch_leaders(argv)
   subscriptions = lab::LeadWatchNotifications.new(store)
   lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
                        quotes: lab::OkxQuotes.new, subscribed: -> { subscriptions.subscribed_traders },
+                       outstanding: -> { lab::LeadScreenStore.new(store).outstanding_traders },
                        screened: -> { lab::LeadScreenStore.new(store).chosen(limit: lab::LeadWatcher::MAX_SCREENED) },
                        stop: -> { stopping }).run(once: options[:once] == true)
 end

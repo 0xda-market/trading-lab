@@ -54,6 +54,22 @@ module ZeroXDA
         end
       end
 
+      # Keep observing eligible positions after rotation until their lifecycle is settled.
+      def outstanding_traders
+        @store.with do |db|
+          db.exec(<<~SQL).map { |row| row.fetch("unique_code") }
+            SELECT DISTINCT o.unique_code
+            FROM #{S}.lead_position_states st
+            JOIN #{S}.lead_position_events o USING (unique_code, sub_position_id)
+            JOIN LATERAL (SELECT id FROM #{S}.lead_screenings WHERE finished_at <= o.observed_at ORDER BY id DESC LIMIT 1) sc ON true
+            JOIN #{S}.lead_screening_results r ON r.screening_id = sc.id AND r.unique_code = o.unique_code AND r.passed
+            WHERE o.kind = 'opened' AND st.status IN ('open', 'close_pending')
+              AND EXISTS (SELECT 1 FROM #{S}.paper_banks b WHERE b.started_at <= o.observed_at AND b.chosen >= r.rank)
+            ORDER BY o.unique_code
+          SQL
+        end
+      end
+
       # Codes of the best traders of the latest screening, best first: what the watcher adds to its list.
       def chosen(limit:)
         @store.with do |db|

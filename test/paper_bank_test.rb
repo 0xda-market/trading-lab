@@ -151,6 +151,23 @@ class PaperBankTest < Minitest::Test
     end
   end
 
+  def test_rotation_keeps_an_eligible_trader_until_confirmation
+    with_database do
+      now = Time.now.utc + 10
+      screens = Lab::LeadScreenStore.new(@store)
+      @watch.observe(CHOSEN, [], now, complete: true, misses: {})
+      screen(CHOSEN, now)
+      @watch.observe(CHOSEN, [position(3, now + 1)], now + 1, complete: true, misses: {})
+      screen(OTHER, now + 2)
+      assert_equal [CHOSEN], screens.outstanding_traders
+      misses = {}
+      2.times { |i| @watch.observe(CHOSEN, [], now + 3 + i, complete: true, misses: misses) }
+      assert_equal [CHOSEN], screens.outstanding_traders
+      @watch.confirm_close(CHOSEN, { "sub_position_id" => "3", "closed_at" => (now + 4).iso8601, "close_price" => "110" }, now + 5)
+      assert_empty screens.outstanding_traders
+    end
+  end
+
   def test_the_http_view_is_private_and_read_only
     with_database do
       app = Lab::HTTPApp.new(token: "test-secret", store: @store)
