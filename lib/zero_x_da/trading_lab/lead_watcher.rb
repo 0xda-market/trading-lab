@@ -125,11 +125,12 @@ module ZeroXDA
         history = @okx.position_history(code, max_pages: 1)
         closes = history.fetch("closes").to_h { |row| [row.fetch("sub_position_id"), row] }
         confirmed = waiting.keys.select { |id| closes.key?(id) }
-        confirmed.each do |id|
+        confirmed_events = confirmed.filter_map do |id|
           event = @store.confirm_close(code, closes.fetch(id), now)
-          quote(code, [event]) if event
           @log.call("lead watcher: CLOSED #{code} #{event['instrument'] || 'hidden'} #{id} at=#{event['exchange_closed_at']} exit=#{event['close_price'] || '-'}") if event
+          event
         end
+        quote(code, confirmed_events, refresh: true)
         (waiting.keys - confirmed).each do |id|
           next unless now - waiting.fetch(id) > CLOSE_CONFIRMATION_SECONDS
           @store.give_up_close(code, id, now)
@@ -150,11 +151,12 @@ module ZeroXDA
       # at all is logged and never counts as a failed read of the trader.
       QUOTED = %w[opened disappeared closed].freeze
 
-      def quote(code, events)
+      def quote(code, events, refresh: false)
         return unless @quotes
         wanted = events.select { |event| QUOTED.include?(event.fetch("kind")) && event["instrument"] }
         return if wanted.empty?
-        quotes = @quotes.quotes(wanted.map { |event| event.fetch("instrument") })
+        instruments = wanted.map { |event| event.fetch("instrument") }
+        quotes = refresh ? @quotes.quotes(instruments, refresh: true) : @quotes.quotes(instruments)
         @store.record_quotes(wanted.to_h { |event| [event.fetch("id"), [event.fetch("instrument"), quotes.fetch(event.fetch("instrument"))]] },
                              fallback_at: @clock.call)
       rescue *RETRYABLE => error

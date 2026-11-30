@@ -15,8 +15,8 @@ module ZeroXDA
     # An opening is copied when its trader was in the first `chosen` of the latest screening finished
     # before the lab saw it. The stake is `stake_share` of the bank's equity at cost, capped so one trader
     # holds at most `max_trader_share` and by the free cash; it enters at the opening's quote (the ask for
-    # a long, the bid for a short) and pays the taker fee. It leaves at the quote kept when the lab saw the
-    # confirmed close, and pays the fee again. Unlevered:
+    # a long, the bid for a short) and pays the taker fee. It leaves at the quote kept when the lab
+    # confirmed the close and pays the fee again. Unlevered:
     # a copy can lose at most its stake. A position still open is valued at the trader's latest mark.
     module PaperBank
       MIN_STAKE = BigDecimal("1")

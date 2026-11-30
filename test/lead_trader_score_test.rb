@@ -117,7 +117,7 @@ class LeadTraderScoreTest < Minitest::Test
       @asked = []
     end
 
-    def quotes(instruments)
+    def quotes(instruments, refresh: false)
       @asked << instruments
       price = @prices.shift
       instruments.uniq.to_h do |name|

@@ -59,7 +59,7 @@ class PrismFeedV2Test < Minitest::Test
       @prices = prices
     end
 
-    def quotes(instruments)
+    def quotes(instruments, refresh: false)
       price = @prices.shift
       instruments.uniq.to_h do |name|
         [name, { "status" => "fresh", "reason" => nil, "last" => price, "bid" => price, "ask" => (BigDecimal(price) + 1).to_s("F"),
