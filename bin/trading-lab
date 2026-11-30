@@ -170,6 +170,12 @@ def screen_leaders(argv)
     unless stopping
       id = screens.record(screening)
       warn "lead screener: screening #{id}: #{screening['results'].count { |item| item['passed'] }} of #{screening['results'].size} passed"
+      held = lab::LeadScreener.holdout(screening["results"])
+      if held
+        side = ->(name) { held[name].then { |part| "#{part['follower_earned']} of #{part['measured']} measured earned later, average later return #{part['average_return'] || '-'}" } }
+        warn "lead screener: screening #{id}: selected on the earlier part #{held.dig('selected', 'traders')} (#{side.call('selected')}); " \
+             "not selected #{held.dig('not_selected', 'traders')} (#{side.call('not_selected')})"
+      end
     end
     break if options[:once]
     (options[:every_hours] * 3600).times { break if stopping; sleep(1) }

@@ -51,6 +51,78 @@ class LeadScreenerTest < Minitest::Test
     assert_equal "2.5", Screener.assess(result(ret: "0.05", drawdown: "0"))[2]
   end
 
+  # --- the held-out later part ------------------------------------------------------------------
+
+  def test_the_window_is_divided_in_time_and_a_copy_still_held_at_the_cut_is_in_neither_part
+    positions = history(10, move: 1, days: 10)
+    cut = positions[7]["opened_at_ms"]
+    positions[3]["closed_at_ms"] = cut - 76_000    # the follower's exit is filled exactly at the cut
+    positions[5]["closed_at_ms"] = cut + 3_600_000 # the leader still holds it at the cut
+    positions[6]["closed_at_ms"] = cut - 30_000    # the leader is out, the follower not yet
+    quotes = FakeQuotes.new.call(positions, 75_000)
+    quotes["quotes"].delete(4)                     # no market quote: placed by the leader's close plus the delay
+    parts = Screener.split(positions, quotes, 75_000)
+
+    assert_equal({ "cut_at" => Time.at(cut / 1000).utc.iso8601(3), "positions" => 10, "selection" => 5, "holdout" => 3, "open_at_cut" => 2 }, parts["counts"])
+    earlier, earlier_quotes = parts["earlier"]
+    later, later_quotes = parts["later"]
+    assert_equal [%w[1 2 3 4 5], %w[8 9 10]], [earlier, later].map { |part| part.map { |row| row["sub_position_id"] } }
+    assert_equal [[0, 1, 2, 3], [0, 1, 2]], [earlier_quotes, later_quotes].map { |part| part["quotes"].keys }
+    assert_equal cut + 76_000, later_quotes["quotes"][0]["entry"].first, "each position keeps its own quote in its part"
+    assert(earlier_quotes["quotes"].values.all? { |quote| quote["exit"].first <= cut }, "nothing the selection reads is filled after the cut")
+    assert(later.all? { |row| row["opened_at_ms"] >= cut }, "nothing held out was opened before the cut")
+    none = Screener.split(positions.first(3), FakeQuotes.new.call(positions.first(3), 75_000), 75_000)
+    assert_equal [nil, 3, 0, 0], none["counts"].values_at("cut_at", "selection", "holdout", "open_at_cut"), "too few positions to hold any out"
+  end
+
+  # The window replayed whole and as its two parts, as a screening does it.
+  def replayed(positions)
+    replay = Lab::CopyReplay.new(Screener::REPLAY)
+    quotes = FakeQuotes.new.call(positions, replay.delay_ms)
+    parts = Screener.split(positions, quotes, replay.delay_ms)
+    [replay.call(positions, quotes), replay.call(*parts["earlier"]), replay.call(*parts["later"]), parts["counts"]]
+  end
+
+  def test_the_earlier_part_selects_and_ranks_and_the_later_part_can_only_veto
+    passed, reason, score, metrics = Screener.judge(*replayed(history(40, move: 2)))
+    assert_equal [true, nil], [passed, reason]
+    assert_equal [40, 28, 12], [metrics["copied"], metrics.dig("selection", "copied"), metrics.dig("holdout", "copied")]
+    assert_equal [28, 12, 0], metrics["split"].values_at("selection", "holdout", "open_at_cut")
+
+    passed, reason, same_score, metrics = Screener.judge(*replayed(history(40, move: 2, later: -1)))
+    assert_equal [false, "holdout_loses", score], [passed, reason, same_score]
+    assert_operator BigDecimal(metrics.dig("holdout", "follower_return")), :<, 0
+    assert_operator BigDecimal(metrics["follower_return"]), :>, 0, "the undivided window is in plus: judged whole, this trader would have passed"
+
+    assert_equal [true, score], Screener.judge(*replayed(history(40, move: 2, later: 9))).values_at(0, 2), "a better later part never lifts the score"
+    assert_equal [false, "follower_loses"], Screener.judge(*replayed(history(40, move: -1, later: 9))).first(2), "the earlier part's reason stands"
+    assert_equal [false, "holdout_too_few"], Screener.judge(*replayed(history(32, move: 2))).first(2), "9 later copies confirm nothing"
+    assert_equal [false, "too_few_trades"], Screener.judge(*replayed(history(3, move: 2))).first(2)
+  end
+
+  def test_the_later_parts_measure_the_choice_the_earlier_parts_made
+    a, b, c, d, e = codes(5)
+    leaders = FakeLeaders.new([a, b, c, d, e].map { |code| trader(code) },
+                              a => history(40, move: 2, later: 1), b => history(40, move: 3, later: -2), c => history(40, move: 1, later: 5),
+                              d => history(40, move: -2, later: 3), e => history(5, move: 3))
+    screening = screener(leaders).call(candidates: 5)
+    by_code = screening["results"].to_h { |item| [item["unique_code"], item] }
+
+    # c did better later, but the rank is the earlier part's; b earned only where he was chosen.
+    assert_equal [[a, 1], [c, 2]], screening["results"].select { |item| item["passed"] }.sort_by { |item| item["rank"] }.map { |item| [item["unique_code"], item["rank"]] }
+    assert_equal [false, "holdout_loses", nil], by_code[b].values_at("passed", "reason", "rank")
+    assert_equal %w[follower_loses too_few_trades], [by_code[d]["reason"], by_code[e]["reason"]]
+
+    later = ->(code) { BigDecimal(by_code[code].dig("metrics", "holdout", "follower_return")) }
+    held = Screener.holdout(screening["results"])
+    assert_equal ["0.3", 10, 2], held.values_at("share", "min_copied", "confirmed")
+    assert_equal({ "traders" => 3, "measured" => 3, "follower_earned" => 2, "average_return" => ((later[a] + later[b] + later[c]) / 3).round(6).to_s("F") }, held["selected"])
+    assert_equal({ "traders" => 2, "measured" => 1, "follower_earned" => 1, "average_return" => later[d].round(6).to_s("F") }, held["not_selected"],
+                 "a trader with too few later copies is counted, not averaged")
+    assert_nil Screener.holdout([{ "passed" => true, "reason" => nil, "metrics" => { "follower_return" => "0.1" } }]), "a screening kept before parts were"
+    assert_nil Screener.holdout([{ "passed" => false, "reason" => "unavailable", "metrics" => {} }])
+  end
+
   # --- the run, with OKX scripted -----------------------------------------------------------------
 
   class FakeLeaders
@@ -99,16 +171,18 @@ class LeadScreenerTest < Minitest::Test
     { "unique_code" => code, "nickname" => nickname, "pnl_ratio_90d" => "1.5", "win_ratio" => "0.6", "aum" => "1000", "lead_days" => 90 }
   end
 
-  # `count` sequential positions over `days`, each closing `move` away from its open price.
-  def history(count, move:, days: 20)
+  # `count` sequential positions over `days`, each closing `move` away from its open price; the
+  # latest three tenths of them, the part a screening holds out, close `later` away instead.
+  def history(count, move:, days: 20, later: move)
     step = days * 86_400_000 / count
     (0...count).map do |index|
       opened = T0.to_i * 1000 + index * step
       closed = opened + (step / 2)
+      change = index < count - count * 3 / 10 ? move : later
       { "sub_position_id" => (index + 1).to_s, "instrument" => "BTC-USDT-SWAP", "side" => "long", "leverage" => "10",
-        "open_price" => "100", "close_price" => (100 + move).to_s, "opened_at_ms" => opened, "closed_at_ms" => closed,
+        "open_price" => "100", "close_price" => (100 + change).to_s, "opened_at_ms" => opened, "closed_at_ms" => closed,
         "opened_at" => Time.at(Rational(opened, 1000)).utc.iso8601(3), "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3),
-        "leader_pnl_ratio" => (move / 10.0).to_s }
+        "leader_pnl_ratio" => (change / 10.0).to_s }
     end
   end
 
@@ -122,7 +196,7 @@ class LeadScreenerTest < Minitest::Test
   def test_a_screening_ranks_the_traders_whose_follower_earned_and_says_why_the_others_did_not
     a, b, c, d = codes(4)
     leaders = FakeLeaders.new([trader(a), trader(b), trader(c), trader(d)],
-                              a => history(30, move: 2), b => history(30, move: 4), c => history(30, move: -2), d => history(5, move: 3))
+                              a => history(40, move: 2), b => history(40, move: 4), c => history(40, move: -2), d => history(5, move: 3))
     screening = screener(leaders).call(candidates: 4)
 
     by_code = screening["results"].to_h { |item| [item["unique_code"], item] }
@@ -130,11 +204,12 @@ class LeadScreenerTest < Minitest::Test
     assert_equal ["follower_loses", "too_few_trades"], [by_code[c]["reason"], by_code[d]["reason"]]
     assert_equal "1.5", by_code[a].dig("metrics", "leaderboard", "pnl_ratio_90d")
     assert_equal({ "follower_delay_seconds" => 75, "max_positions" => 100 }, screening.dig("options", "replay"))
+    assert_equal({ "share" => "0.3", "min_copied" => 10 }, screening.dig("options", "holdout"), "a kept screening says by which rule it chose")
   end
 
   def test_the_pool_follows_the_leaderboard_across_pages_and_stops_at_the_number_asked
     traders = codes(45).map { |code| trader(code) }
-    leaders = FakeLeaders.new(traders, traders.to_h { |item| [item["unique_code"], history(30, move: 1)] })
+    leaders = FakeLeaders.new(traders, traders.to_h { |item| [item["unique_code"], history(40, move: 1)] })
     screening = screener(leaders).call(candidates: 25, ranking: { "sort" => "pnl_ratio" })
 
     assert_equal 25, screening["results"].size
@@ -147,14 +222,14 @@ class LeadScreenerTest < Minitest::Test
   def test_a_trader_too_active_to_quote_is_replayed_on_fewer_positions_and_one_failure_never_stops_the_others
     a, b, c = codes(3)
     leaders = FakeLeaders.new([trader(a), trader(b), trader(c)],
-                              a => history(100, move: 2), b => Lab::OkxLeadTraders::Error.new("OKX responded with HTTP 502"), c => history(30, move: 1))
+                              a => history(100, move: 2, days: 40), b => Lab::OkxLeadTraders::Error.new("OKX responded with HTTP 502"), c => history(40, move: 1))
     quotes = FakeQuotes.new(over_budget: [100])
     log = []
     screening = screener(leaders, quotes, log).call(candidates: 3)
 
     by_code = screening["results"].to_h { |item| [item["unique_code"], item] }
     assert_equal [true, 50], [by_code[a]["passed"], by_code[a].dig("metrics", "copied")]
-    assert_equal [100, 50, 30], quotes.sizes
+    assert_equal [100, 50, 40], quotes.sizes, "each window is quoted once, however many parts it is replayed in"
     assert_equal [false, "unavailable"], by_code[b].values_at("passed", "reason")
     assert by_code[c]["passed"]
     assert(log.any? { |line| line.include?(b) && line.include?("unavailable") })
@@ -164,7 +239,7 @@ class LeadScreenerTest < Minitest::Test
 
   def test_a_stop_ends_the_screening_between_traders
     traders = codes(3).map { |code| trader(code) }
-    leaders = FakeLeaders.new(traders, traders.to_h { |item| [item["unique_code"], history(30, move: 1)] })
+    leaders = FakeLeaders.new(traders, traders.to_h { |item| [item["unique_code"], history(40, move: 1)] })
     calls = 0
     screening = screener(leaders).call(candidates: 3, stop: -> { (calls += 1) > 2 })
     assert_equal 2, screening["results"].size
@@ -183,7 +258,7 @@ class LeadScreenerTest < Minitest::Test
   end
 
   def run_screening(moves)
-    leaders = FakeLeaders.new(moves.keys.map { |code| trader(code) }, moves.transform_values { |move| history(30, move: move) })
+    leaders = FakeLeaders.new(moves.keys.map { |code| trader(code) }, moves.transform_values { |move| history(40, move: move) })
     screener(leaders).call(candidates: moves.size)
   end
 
@@ -200,6 +275,9 @@ class LeadScreenerTest < Minitest::Test
       assert_equal "follower_loses", latest["results"].last["reason"]
       assert_equal [b, a], @screens.chosen(limit: 10)
       assert_equal [b], @screens.chosen(limit: 1)
+      assert_equal [2, 2, 1], [latest.dig("holdout", "selected", "traders"), latest.dig("holdout", "confirmed"), latest.dig("holdout", "not_selected", "traders")]
+      assert_equal [latest["holdout"], 1], @screens.latest(limit: 1).then { |one| [one["holdout"], one["results"].size] }, "the summary covers every trader, whatever the limit"
+      assert_equal %w[holdout selection split], (latest["results"].first["metrics"].keys & %w[selection holdout split]).sort, "both parts are kept with the result"
       assert_raises(Lab::ResearchStore::Unavailable, "screenings are append-only") { @store.with { |db| db.exec("DELETE FROM trading_lab.lead_screening_results") } }
     end
   end
@@ -244,6 +322,7 @@ class LeadScreenerTest < Minitest::Test
       @screens.record(run_screening(a => 1, b => -1))
       status, body = call.call("limit=1")
       assert_equal [200, [a]], [status, body.dig("data", "screening", "results").map { |item| item["unique_code"] }]
+      assert_equal [1, 1, 1], body.dig("data", "screening", "holdout").then { |held| [held.dig("selected", "traders"), held["confirmed"], held.dig("not_selected", "traders")] }
       assert_equal 401, call.call("", "wrong").first
       assert_equal 422, call.call("limit=0").first
       assert_equal 422, call.call("x=1").first
