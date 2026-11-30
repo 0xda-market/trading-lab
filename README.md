@@ -6,6 +6,12 @@ Deterministic, **paper-only** trade replay and research service for the existing
 **User interface:** the existing `0xda-market/webapp-core` hosted by `0xda-market/telegram-bot`; Trading Lab does not create a second UI.
 **Safety:** no live orders, account trading keys, wallet access, payment balance, exchange execution or production deployment.
 
+## Product direction
+
+Trading Lab should guide a person through a repeatable decision in Telegram first, then through the same decision in the Mini App and web. Before a paper entry, show the available price, the condition that invalidates the idea, and the planned loss at that exit in the user's currency, with costs and an allowance for worse execution. Let the person follow on paper, wait, or skip. After the exit, show what the follower could have earned after costs and which assumptions or missing observations affect the result.
+
+Accept uncertainty and take a measured step when the downside fits the experiment budget. Confidence is a reason to run a bounded experiment. Decisions to increase exposure require observed results under the follower's execution conditions.
+
 ## Run tests and CLI
 
 ```sh
