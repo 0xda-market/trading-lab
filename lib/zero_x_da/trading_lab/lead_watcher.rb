@@ -131,9 +131,16 @@ module ZeroXDA
         counts = events.group_by { |event| event.fetch("kind") }.transform_values(&:size)
         @log.call("lead watcher: #{code} #{counts.map { |kind, count| "#{kind}=#{count}" }.join(' ')}")
         events.each do |event|
-          next unless %w[opened closed].include?(event.fetch("kind"))
-          @log.call("lead watcher: #{event.fetch('kind').upcase} #{code} #{event['instrument'] || 'hidden'} #{event['side']} " \
-                    "lever=#{event['leverage'] || '-'} entry=#{event['open_price'] || '-'}")
+          case event.fetch("kind")
+          when "opened"
+            @log.call("lead watcher: OPENED #{code} #{event['instrument'] || 'hidden'} #{event['side']} " \
+                      "lever=#{event['leverage'] || '-'} entry=#{event['open_price'] || '-'}")
+          when "updated"
+            @log.call("lead watcher: UPDATED #{code} #{event['instrument'] || 'hidden'} #{event.fetch('sub_position_id')} " \
+                      "size=#{event['previous_size']}->#{event['size']}")
+          when "revealed"
+            @log.call("lead watcher: REVEALED #{code} #{event['instrument']} #{event.fetch('sub_position_id')}")
+          end
         end
       end
 

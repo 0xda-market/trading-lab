@@ -94,8 +94,9 @@ class LeadWatchTest < Minitest::Test
 
   # --- planner --------------------------------------------------------------------------
 
-  def plan(positions, open: [], ever: nil, first: false, complete: true, misses: {}, confirm: 2)
-    Store.plan(positions: positions, open_ids: open, ever_ids: ever || open, first_sight: first, complete: complete, misses: misses, confirm: confirm)
+  def plan(positions, open: [], ever: nil, first: false, complete: true, misses: {}, known: {}, confirm: 2)
+    Store.plan(positions: positions, open_ids: open, ever_ids: ever || open, first_sight: first, complete: complete, misses: misses, known: known,
+                                                                                                                                       confirm: confirm)
   end
 
   def test_the_first_read_of_a_trader_is_a_baseline_not_an_opening
@@ -130,6 +131,20 @@ class LeadWatchTest < Minitest::Test
     events, misses = plan([], open: %w[1], complete: false)
     assert_empty events
     assert_empty misses
+  end
+
+  def test_a_known_position_whose_size_changed_is_updated_and_one_whose_details_appear_is_revealed
+    known = { "1" => { "hidden" => "f", "size" => "1.0" }, "2" => { "hidden" => "t", "size" => nil }, "3" => { "hidden" => "f", "size" => "2" } }
+    events, = plan([position(1, size: "0.5"), position(2), position(3, size: "2.000")], open: %w[1 2 3], known: known)
+    assert_equal [["updated", "1", "1.0"], ["revealed", "2", nil]], events.map { |kind, item| [kind, item["sub_position_id"], item["previous_size"]] }
+  end
+
+  def test_a_size_okx_hides_is_unknown_not_a_change
+    hidden = position(1, "hidden" => true, "instrument" => nil, "size" => nil)
+    events, = plan([hidden], open: %w[1], known: { "1" => { "hidden" => "f", "size" => "1.0" } })
+    assert_empty events
+    events, = plan([position(1)], open: %w[1], known: { "1" => { "hidden" => "f", "size" => nil } })
+    assert_empty events
   end
 
   # --- store, watcher and HTTP view (real database) -------------------------------------
@@ -217,6 +232,90 @@ class LeadWatchTest < Minitest::Test
       assert_equal ["3", "20.000", "120.000", "200.000", "220.000"], total.values_at("measured", "min_seconds", "median_seconds", "p90_seconds", "max_seconds")
       assert_raises(ArgumentError) { @watch.events(limit: 0) }
       assert_raises(ArgumentError) { @watch.events(kind: "bogus") }
+    end
+  end
+
+  def states(code: CODE)
+    @watch.positions(unique_code: code, now: T0 + 3600).to_h { |item| [item["sub_position_id"], item] }
+  end
+
+  def test_the_latest_confirmed_state_follows_each_read_and_records_size_changes
+    with_database do
+      observe([position(1)], T0)
+      state = states.fetch("1")
+      assert_equal ["open", "1.0", "101.0", "f"], state.values_at("status", "size", "mark_price", "hidden")
+      assert_equal state["first_seen_at"], state["last_seen_at"]
+
+      assert_empty observe([position(1, mark_price: "105.5", unrealized_pnl: "5.5")], T0 + 60), "a new mark is state, not an event"
+      state = states.fetch("1")
+      assert_equal %w[105.5 5.5], state.values_at("mark_price", "unrealized_pnl")
+      assert_equal (T0 + 60).strftime("%Y-%m-%d %H:%M:%S"), state["last_seen_at"][0, 19]
+      assert_equal T0.strftime("%Y-%m-%d %H:%M:%S"), state["changed_at"][0, 19], "nothing changed but the mark"
+
+      updated = observe([position(1, size: "0.4", margin: "2.0")], T0 + 120)
+      assert_equal [["updated", "1.0", "0.4"]], updated.map { |event| event.values_at("kind", "previous_size", "size") }
+      state = states.fetch("1")
+      assert_equal ["0.4", "2.0"], state.values_at("size", "margin")
+      assert_equal (T0 + 120).strftime("%Y-%m-%d %H:%M:%S"), state["changed_at"][0, 19]
+      event = @watch.events(kind: "updated").first
+      assert_equal ["1", "0.4"], [event["previous_size"].sub(/\.0+\z/, ""), event["size"]]
+      assert_equal event["id"], state["last_event_id"]
+      assert_empty observe([position(1, size: "0.4")], T0 + 180), "the same size again is no change"
+    end
+  end
+
+  def test_a_hidden_position_whose_details_appear_is_revealed_and_hidden_details_keep_their_last_value
+    with_database do
+      observe([], T0)
+      hidden = ->(id) { position(id, "hidden" => true, "instrument" => nil, "open_price" => nil, "size" => nil, "mark_price" => nil, "opened_at" => nil, "opened_at_ms" => nil) }
+      observe([hidden.call(4)], T0 + 5)
+      state = states.fetch("4")
+      assert_equal ["t", nil, nil, nil], state.values_at("hidden", "instrument", "size", "details_seen_at")
+
+      revealed = observe([position(4, instrument: "ETH-USDT-SWAP")], T0 + 65)
+      assert_equal %w[revealed], revealed.map { |event| event["kind"] }
+      state = states.fetch("4")
+      assert_equal ["f", "ETH-USDT-SWAP", "1.0", "100.0"], state.values_at("hidden", "instrument", "size", "open_price")
+      assert_equal (T0 + 65).strftime("%Y-%m-%d %H:%M:%S"), state["details_seen_at"][0, 19]
+
+      assert_empty observe([hidden.call(4)], T0 + 125), "hiding again is no event"
+      state = states.fetch("4")
+      assert_equal ["t", "ETH-USDT-SWAP", "1.0", nil], state.values_at("hidden", "instrument", "size", "mark_price")
+      assert_equal (T0 + 65).strftime("%Y-%m-%d %H:%M:%S"), state["details_seen_at"][0, 19], "details were last visible then"
+      assert_equal (T0 + 125).strftime("%Y-%m-%d %H:%M:%S"), state["last_seen_at"][0, 19]
+    end
+  end
+
+  def test_a_gone_position_is_close_pending_with_its_last_state_and_open_again_if_it_returns
+    with_database do
+      observe([position(1), position(2)], T0)
+      observe([position(2)], T0 + 60)
+      assert_equal "open", states.fetch("1")["status"], "one missing read is not a disappearance"
+      observe([position(2)], T0 + 120)
+      gone = states.fetch("1")
+      assert_equal ["close_pending", "1.0", "101.0"], gone.values_at("status", "size", "mark_price")
+      assert_equal (T0 + 120).strftime("%Y-%m-%d %H:%M:%S"), gone["disappeared_at"][0, 19]
+      assert_equal T0.strftime("%Y-%m-%d %H:%M:%S"), gone["last_seen_at"][0, 19]
+      assert_equal %w[1], @watch.positions(status: "close_pending").map { |item| item["sub_position_id"] }
+      assert_equal "3600.000", gone["last_seen_age_seconds"]
+
+      observe([position(1), position(2)], T0 + 180)
+      back = states.fetch("1")
+      assert_equal ["open", nil], back.values_at("status", "disappeared_at")
+      assert_raises(ArgumentError) { @watch.positions(status: "closed") }
+      assert_raises(ArgumentError) { @watch.positions(limit: 201) }
+    end
+  end
+
+  def test_positions_recorded_before_the_state_table_get_their_state_from_the_latest_event
+    with_database do
+      observe([position(1), position(2)], T0)
+      2.times { |index| observe([position(2)], T0 + 60 * (index + 1)) }
+      @store.with do |db|
+        db.exec("DELETE FROM trading_lab.lead_position_states")
+        db.exec(File.read(File.expand_path("../db/migrate/007_lead_position_states.sql", __dir__), encoding: "UTF-8").split("-- Positions recorded before").last.sub(/\A[^\n]*\n/, ""))
+      end
+      assert_equal({ "1" => "close_pending", "2" => "open" }, states.transform_values { |item| item["status"] })
     end
   end
 
@@ -356,6 +455,10 @@ class LeadWatchTest < Minitest::Test
       status, body = call(app, "/v1/watch/leaders/status")
       assert_equal [200, ["ok"]], [status, body.dig("data", "targets").map { |item| item["last_outcome"] }]
       assert_equal 422, call(app, "/v1/watch/leaders/status", query: "x=1").first
+      status, body = call(app, "/v1/watch/leaders/positions", query: "unique_code=#{CODE}&status=open")
+      assert_equal [200, [%w[1 open]]], [status, body.dig("data", "positions").map { |item| item.values_at("sub_position_id", "status") }]
+      assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "status=closed").first
+      assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "kind=opened").first
       assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil), "/v1/watch/leaders/events").first
     end
   end
