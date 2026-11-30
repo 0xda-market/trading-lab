@@ -15,12 +15,11 @@ module ZeroXDA
     # An opening is copied when its trader was in the first `chosen` of the latest screening finished
     # before the lab saw it. The stake is `stake_share` of the bank's equity at cost, capped so one trader
     # holds at most `max_trader_share` and by the free cash; it enters at the opening's quote (the ask for
-    # a long, the bid for a short) and pays the taker fee. It leaves at the quote kept when the lab saw the
-    # position gone, or at OKX's close price when that quote is missing, and pays the fee again. Unlevered:
+    # a long, the bid for a short) and pays the taker fee. It leaves at the quote kept when the lab
+    # confirmed the close and pays the fee again. Unlevered:
     # a copy can lose at most its stake. A position still open is valued at the trader's latest mark.
     module PaperBank
       MIN_STAKE = BigDecimal("1")
-      EXIT_STATUSES = %w[close_pending closed close_unconfirmed].freeze
 
       module_function
 
@@ -45,7 +44,7 @@ module ZeroXDA
       def events(trades)
         list = trades.flat_map do |trade|
           opening = [[time(trade.fetch("entry_at")), 0, :open, trade]]
-          exit_at = trade["exit_at"] && EXIT_STATUSES.include?(trade["status"]) ? time(trade["exit_at"]) : nil
+          exit_at = trade["exit_at"] && trade["status"] == "closed" ? time(trade["exit_at"]) : nil
           exit_at ? opening + [[exit_at, 1, :close, trade]] : opening
         end
         list.sort_by { |at, order, _, trade| [at, order, trade.fetch("sub_position_id").to_i] }.map { |at, _, kind, trade| [at, kind, trade] }
@@ -74,7 +73,7 @@ module ZeroXDA
         position = state[:open][key(trade)]
         return unless position
 
-        price = fresh_price(trade["exit_quote"], position[:direction].positive? ? "bid" : "ask") || positive(trade["close_price"])
+        price = fresh_price(trade["exit_quote"], position[:direction].positive? ? "bid" : "ask")
         return unless price # no exit price yet: the copy stays open at the trader's mark
 
         value = value(position, price)
@@ -84,7 +83,7 @@ module ZeroXDA
         state[:open].delete(key(trade))
         state[:closed] << { "unique_code" => position[:trader], "sub_position_id" => trade.fetch("sub_position_id"), "instrument" => trade["instrument"],
                             "side" => trade["side"], "stake" => decimal(position[:stake]), "entry_price" => decimal(position[:entry]),
-                            "exit_price" => decimal(price), "pnl" => decimal(proceeds - position[:stake]), "closed_at" => at.utc.iso8601(3) }
+                            "exit_source" => "okx_confirmed_close_quote", "exit_price" => decimal(price), "pnl" => decimal(proceeds - position[:stake]), "closed_at" => at.utc.iso8601(3) }
         equity = at_cost(state)
         state[:peak] = [state[:peak], equity].max
         state[:drawdown] = [state[:drawdown], (state[:peak] - equity) / state[:peak]].max
@@ -96,6 +95,7 @@ module ZeroXDA
           value = value(position, mark)
           { "unique_code" => position[:trader], "sub_position_id" => position[:trade].fetch("sub_position_id"),
             "instrument" => position[:trade]["instrument"], "side" => position[:trade]["side"], "stake" => decimal(position[:stake]),
+            "exit_status" => position[:trade]["status"] == "closed" ? "no_exit_quote" : position[:trade]["status"],
             "entry_price" => decimal(position[:entry]), "mark_price" => decimal(mark), "unrealized_pnl" => decimal(value - position[:stake]) }
         end
         starting = BigDecimal(bank.fetch("starting_cash").to_s)
@@ -134,7 +134,7 @@ module ZeroXDA
 
       def fresh_price(quote, side)
         return nil unless quote.is_a?(Hash) && quote["status"] == "fresh"
-        positive(quote[side]) || positive(quote["last"])
+        positive(quote[side])
       end
 
       def positive(value)
@@ -160,16 +160,16 @@ module ZeroXDA
     class PaperBankStore
       S = ResearchStore::SCHEMA
       TRADES_SQL = <<~SQL
-        SELECT o.unique_code, o.sub_position_id, o.observed_at AS entry_at, st.side, st.instrument, st.status, st.mark_price, st.close_price,
+        SELECT o.unique_code, o.sub_position_id, GREATEST(o.observed_at, eq.fetched_at) AS entry_at, o.side, o.instrument, st.status, st.mark_price, st.close_price,
                eq.status AS entry_status, eq.bid AS entry_bid, eq.ask AS entry_ask, eq.last AS entry_last,
-               d.observed_at AS exit_at, xq.status AS exit_status, xq.bid AS exit_bid, xq.ask AS exit_ask, xq.last AS exit_last
+               GREATEST(d.observed_at, xq.fetched_at) AS exit_at, xq.status AS exit_status, xq.bid AS exit_bid, xq.ask AS exit_ask, xq.last AS exit_last
         FROM #{S}.lead_position_events o
         JOIN #{S}.lead_position_states st ON st.unique_code = o.unique_code AND st.sub_position_id = o.sub_position_id
         JOIN LATERAL (SELECT id FROM #{S}.lead_screenings WHERE finished_at <= o.observed_at ORDER BY id DESC LIMIT 1) sc ON true
         JOIN #{S}.lead_screening_results r ON r.screening_id = sc.id AND r.unique_code = o.unique_code AND r.passed AND r.rank <= $2
         LEFT JOIN #{S}.lead_event_quotes eq ON eq.event_id = o.id
         LEFT JOIN LATERAL (SELECT id, observed_at FROM #{S}.lead_position_events g WHERE g.unique_code = o.unique_code
-                           AND g.sub_position_id = o.sub_position_id AND g.kind = 'disappeared' AND g.id > o.id ORDER BY g.id DESC LIMIT 1) d ON true
+                           AND g.sub_position_id = o.sub_position_id AND g.kind = 'closed' AND g.id > o.id ORDER BY g.id DESC LIMIT 1) d ON true
         LEFT JOIN #{S}.lead_event_quotes xq ON xq.event_id = d.id
         WHERE o.kind = 'opened' AND o.observed_at >= $1
         ORDER BY o.observed_at, o.id

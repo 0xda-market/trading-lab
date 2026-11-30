@@ -51,6 +51,15 @@ class OkxQuotesTest < Minitest::Test
     assert_equal [["/api/v5/market/tickers", "SWAP"], ["/api/v5/market/tickers", "SPOT"]], requests
   end
 
+  def test_refresh_reads_a_new_ticker_instead_of_reusing_the_cached_quote
+    pages = { "SWAP" => [ticker("BTC-USDT-SWAP")] }
+    api, requests = quotes(pages)
+    assert_equal "61000.4", api.quote("BTC-USDT-SWAP")["bid"]
+    pages["SWAP"] = [ticker("BTC-USDT-SWAP", bid: "61000.3")]
+    assert_equal "61000.3", api.quotes(["BTC-USDT-SWAP"], refresh: true).fetch("BTC-USDT-SWAP")["bid"]
+    assert_equal 2, requests.size
+  end
+
   def test_a_quote_okx_has_not_updated_for_a_minute_is_stale_and_says_so
     api, = quotes({ "SWAP" => [ticker("BTC-USDT-SWAP", at: T0 - 61), ticker("ETH-USDT-SWAP", at: T0 - 60)] })
     result = api.quotes(%w[BTC-USDT-SWAP ETH-USDT-SWAP])
