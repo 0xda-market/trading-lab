@@ -7,6 +7,7 @@ require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
 require_relative "lead_loss_streak"
 require_relative "okx_quotes"
+require_relative "lead_screen_store"
 
 module ZeroXDA
   module TradingLab
@@ -28,7 +29,10 @@ module ZeroXDA
 
       # `subscribed` returns the traders people subscribed to; they are watched after the
       # configured `leaders`, with the configured and subscribed sets bounded independently.
-      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil,
+      # How many of the latest screening's best traders are watched, so their forward record builds up.
+      MAX_SCREENED = 10
+
+      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil, screened: -> { [] },
                      clock: -> { Time.now.utc }, sleeper: ->(seconds) { sleep(seconds) }, stop: -> { false }, log: ->(line) { warn(line) })
         @leaders = leaders.map(&:to_s)
         unless (1..MAX_LEADERS).cover?(@leaders.size) && @leaders.uniq.size == @leaders.size && @leaders.all? { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
@@ -37,6 +41,7 @@ module ZeroXDA
         raise ArgumentError, "interval_seconds must be at least #{MIN_INTERVAL_SECONDS}" unless interval_seconds.is_a?(Integer) && interval_seconds >= MIN_INTERVAL_SECONDS
         @store = store
         @subscribed = subscribed
+        @screened = screened
         @okx = okx
         @quotes = quotes
         @interval = interval_seconds
@@ -84,10 +89,19 @@ module ZeroXDA
       # be read the configured list still runs.
       def targets
         wished = @subscribed.call.map(&:to_s).select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
-        (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS)).uniq
+        (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) + screened).uniq
       rescue *RETRYABLE => error
         @log.call("lead watcher: subscriptions unavailable, watching the configured list only: #{error.message}")
         @leaders
+      end
+
+      # The best traders of the latest screening, after the configured and subscribed ones. A screening
+      # that cannot be read leaves the rest of the list as it is.
+      def screened
+        @screened.call.map(&:to_s).select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }.first(MAX_SCREENED)
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: screening unavailable: #{error.message}")
+        []
       end
 
       private
