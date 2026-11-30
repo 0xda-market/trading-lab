@@ -372,10 +372,17 @@ module ZeroXDA
                        "open_price" => decimal_text(values["open_price"]) },
           "close_price" => decimal_text(values["close_price"]), "exchange_opened_at" => opened && Time.parse(opened.to_s).utc.iso8601(3),
           "exchange_closed_at" => Time.parse(closed.to_s).utc.iso8601(3), "observed_at" => observed_at.utc.iso8601(6),
-          "held_seconds" => opened && format("%.0f", Time.parse(closed.to_s) - Time.parse(opened.to_s)),
+          "held_seconds" => held_seconds(opened, closed),
           "trader_return" => leader, "trader_return_levered" => leader && leverage && decimal_text(BigDecimal(leader) * BigDecimal(leverage.to_s), 6),
           "follower_return" => one["follower_return"], "follower_unmeasured_reason" => one["unmeasured_reason"] || (one.empty? ? "not_seen_opening" : nil), "trader_record" => record
         }
+      end
+
+      # How long the position was open by OKX's own times; unknown if either is missing or they disagree.
+      def held_seconds(opened, closed)
+        return nil if opened.nil?
+        seconds = Time.parse(closed.to_s) - Time.parse(opened.to_s)
+        seconds.negative? ? nil : format("%.0f", seconds)
       end
 
       def decimal_text(value, digits = nil)

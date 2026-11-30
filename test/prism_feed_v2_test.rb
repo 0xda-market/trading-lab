@@ -169,6 +169,21 @@ class PrismFeedV2Test < Minitest::Test
     end
   end
 
+  def test_a_close_time_before_the_open_time_leaves_the_holding_time_unknown
+    with_database do
+      base = Time.now.utc - 100
+      early = [{ "sub_position_id" => "1", "closed_at_ms" => 0, "closed_at" => nil, "close_price" => "112" }]
+      @base = base
+      okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1)), reading, reading] },
+                            { CODE => [early.map { |row| row.merge("closed_at_ms" => ((base + 10).to_f * 1000).to_i, "closed_at" => (base + 10).iso8601(3)) }] })
+      lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: ScriptedQuotes.new(%w[101 120]), interval_seconds: 15,
+                                 subscribed: -> { [CODE] }, clock: -> { @now }, sleeper: ->(_) {}, log: ->(_) {})
+      [0, 30, 75, 90].each { |offset| @now = base + offset; lab.cycle }
+      payload = feed.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }.dig("artifact", "payload")
+      assert_equal [nil, true], [payload["held_seconds"], !payload["exchange_opened_at"].nil?]
+    end
+  end
+
   def test_a_losing_streak_is_carried_with_the_traders_record
     with_database do
       @store.with do |db|
