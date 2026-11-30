@@ -36,6 +36,7 @@ module ZeroXDA
       WATCH_EVENTS_PATH = "/v1/watch/leaders/events"
       WATCH_LAG_PATH = "/v1/watch/leaders/lag"
       WATCH_STATUS_PATH = "/v1/watch/leaders/status"
+      WATCH_POSITIONS_PATH = "/v1/watch/leaders/positions"
       WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
@@ -77,7 +78,7 @@ module ZeroXDA
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
-                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
+                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code || decision_id
@@ -92,7 +93,7 @@ module ZeroXDA
         return stored_runs(env["QUERY_STRING"].to_s) if route.last == RUNS_PATH
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
-        return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH].include?(route.last)
+        return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH, WATCH_POSITIONS_PATH].include?(route.last)
         return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
         return watch_notifications(env["QUERY_STRING"].to_s) if route.last == WATCH_NOTIFICATIONS_PATH
         return reply(200, status: "ok", data: watch_notifications_store.summary(summary_code)) if summary_code
@@ -273,15 +274,19 @@ module ZeroXDA
         return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
         pairs = URI.decode_www_form(raw_query)
         query = pairs.to_h
-        allowed = path == WATCH_EVENTS_PATH ? %w[after limit unique_code kind] : []
+        allowed = { WATCH_EVENTS_PATH => %w[after limit unique_code kind], WATCH_POSITIONS_PATH => %w[limit unique_code status] }.fetch(path, [])
         raise ArgumentError, "unknown or duplicate query parameter" unless pairs.size == query.size && (query.keys - allowed).empty?
         store = LeadWatchStore.new(@store)
         return reply(200, status: "ok", data: { "lag" => store.lag }) if path == WATCH_LAG_PATH
         return reply(200, status: "ok", data: { "targets" => store.status }) if path == WATCH_STATUS_PATH
         code = query["unique_code"]
         raise ArgumentError, "unique_code is invalid" unless code.nil? || OkxLeadTraders::UNIQUE_CODE.match?(code)
+        limit = query.key?("limit") ? whole(query["limit"], "limit") : 100
+        if path == WATCH_POSITIONS_PATH
+          return reply(200, status: "ok", data: { "positions" => store.positions(unique_code: code, status: query["status"], limit: limit) })
+        end
         events = store.events(after: query.key?("after") ? whole(query["after"], "after") : 0,
-                              limit: query.key?("limit") ? whole(query["limit"], "limit") : 100, unique_code: code, kind: query["kind"])
+                              limit: limit, unique_code: code, kind: query["kind"])
         reply(200, status: "ok", data: { "events" => events })
       end
 
