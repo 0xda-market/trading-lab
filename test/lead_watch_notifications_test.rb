@@ -262,9 +262,10 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal [CODE, OTHER], seen
       logs = []
       broken = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, interval_seconds: 15,
-                                    subscribed: -> { raise Lab::ResearchStore::Unavailable, "down" }, clock: -> { T0 }, log: ->(line) { logs << line })
-      assert_equal [CODE], broken.targets
-      assert(logs.any? { |line| line.include?("configured list only") })
+                                    subscribed: -> { raise Lab::ResearchStore::Unavailable, "down" }, outstanding: -> { [OTHER] },
+                                    clock: -> { T0 }, log: ->(line) { logs << line })
+      assert_equal [CODE, OTHER], broken.targets
+      assert(logs.any? { |line| line.include?("subscriptions unavailable") })
       many = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, interval_seconds: 15,
                                   subscribed: -> { Array.new(60) { |index| format("%016X", index + 1) } }, clock: -> { T0 }, log: ->(line) { logs << line })
       assert_equal 51, many.targets.size
