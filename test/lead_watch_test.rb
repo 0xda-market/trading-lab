@@ -302,7 +302,7 @@ class LeadWatchTest < Minitest::Test
       observe([position(1), position(2)], T0 + 180)
       back = states.fetch("1")
       assert_equal ["open", nil], back.values_at("status", "disappeared_at")
-      assert_raises(ArgumentError) { @watch.positions(status: "closed") }
+      assert_raises(ArgumentError) { @watch.positions(status: "gone") }
       assert_raises(ArgumentError) { @watch.positions(limit: 201) }
     end
   end
@@ -457,7 +457,7 @@ class LeadWatchTest < Minitest::Test
       assert_equal 422, call(app, "/v1/watch/leaders/status", query: "x=1").first
       status, body = call(app, "/v1/watch/leaders/positions", query: "unique_code=#{CODE}&status=open")
       assert_equal [200, [%w[1 open]]], [status, body.dig("data", "positions").map { |item| item.values_at("sub_position_id", "status") }]
-      assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "status=closed").first
+      assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "status=gone").first
       assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "kind=opened").first
       assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil), "/v1/watch/leaders/events").first
     end

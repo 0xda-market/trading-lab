@@ -43,7 +43,6 @@ module ZeroXDA
         @stop = stop
         @log = log
         @misses = Hash.new { |hash, code| hash[code] = {} }
-        @unconfirmed = Hash.new { |hash, code| hash[code] = {} }
       end
 
       # Polls until stopped; `once` ends after the first cycle.
@@ -73,9 +72,8 @@ module ZeroXDA
             end
             events = @store.observe(code, read.fetch("positions"), observed_at, complete: read.fetch("complete"), misses: @misses[code])
             report(code, events)
-            note_disappearances(code, events, observed_at) if followed.include?(code)
           end
-          check_losing_streak(code, @clock.call) if followed.include?(code) && !@unconfirmed[code].empty?
+          check_closes(code, followed: followed.include?(code))
         end
       end
 
@@ -98,26 +96,29 @@ module ZeroXDA
         []
       end
 
-      def note_disappearances(code, events, observed_at)
-        events.each { |event| @unconfirmed[code][event.fetch("sub_position_id")] ||= observed_at if event.fetch("kind") == "disappeared" }
-      end
-
-      # A position that left the open list has closed once OKX's public history lists it. Then the
-      # trader's latest closes are weighed: a streak of losses is queued for the followers. A read
-      # that fails keeps the positions waiting, and never touches the trader's observation status.
-      def check_losing_streak(code, now)
-        waiting = @unconfirmed[code]
+      # A position that left the open list (close_pending in the store, so a restart keeps waiting) has
+      # closed once OKX's public closed history lists its sub-position id with a close time; the close
+      # time and, when OKX gives it, the average close price are recorded. Only then, and only for a
+      # followed trader, the latest closes are weighed and a streak of losses is queued. A read that
+      # fails keeps the positions waiting and never touches the trader's observation status.
+      def check_closes(code, followed:)
+        waiting = @store.pending_closes(code)
+        return if waiting.empty?
+        now = @clock.call
         history = @okx.position_history(code, max_pages: 1)
-        rows = history.fetch("positions")
-        listed = rows.map { |row| row.fetch("sub_position_id") }
-        confirmed = waiting.keys & listed
-        confirmed.each { |id| waiting.delete(id) }
-        waiting.delete_if do |id, since|
-          expired = now - since > CLOSE_CONFIRMATION_SECONDS
-          @log.call("lead watcher: #{code}: position #{id} is still not in the public closed history; no longer waiting") if expired
-          expired
+        closes = history.fetch("closes").to_h { |row| [row.fetch("sub_position_id"), row] }
+        confirmed = waiting.keys.select { |id| closes.key?(id) }
+        confirmed.each do |id|
+          event = @store.confirm_close(code, closes.fetch(id), now)
+          @log.call("lead watcher: CLOSED #{code} #{event['instrument'] || 'hidden'} #{id} at=#{event['exchange_closed_at']} exit=#{event['close_price'] || '-'}") if event
         end
-        return if confirmed.empty?
+        (waiting.keys - confirmed).each do |id|
+          next unless now - waiting.fetch(id) > CLOSE_CONFIRMATION_SECONDS
+          @store.give_up_close(code, id, now)
+          @log.call("lead watcher: #{code}: position #{id} is still not in the public closed history; no longer waiting")
+        end
+        return if confirmed.empty? || !followed
+        rows = history.fetch("positions")
         streak = LeadLossStreak.assess(rows, exhausted: history.dig("coverage", "pagination") == "exhausted")
         return unless streak
         queued = @store.queue_loss_streak(code, streak, now)

@@ -78,6 +78,8 @@ module ZeroXDA
         rows = []
         seen_ids = {}
         excluded_without_close_time = 0
+        excluded_without_close_price = 0
+        closes = []
         after = nil
         pages_fetched = 0
         pagination = "page_limit_reached"
@@ -108,7 +110,14 @@ module ZeroXDA
               field(row, "openTime", /\A\d{13}\z/)
               excluded_without_close_time += 1
             else
-              rows << position(row, unique_code.to_s)
+              closes << close(row, id)
+              # A close OKX reports without its average price confirms the close but cannot be
+              # priced: it is kept as a close and left out of the priced positions.
+              if row["closeAvgPx"] == ""
+                excluded_without_close_price += 1
+              else
+                rows << position(row, unique_code.to_s)
+              end
             end
           end
           if data.size < 100
@@ -119,13 +128,14 @@ module ZeroXDA
           after = ids.min_by(&:to_i)
         end
         positions = rows.sort_by { |row| [row["opened_at_ms"], row["sub_position_id"].to_i] }
-        { "positions" => positions, "coverage" => {
+        { "positions" => positions, "closes" => closes.sort_by { |row| [row["closed_at_ms"], row["sub_position_id"].to_i] }, "coverage" => {
           "source" => "okx_public_closed_swap_positions", "source_window" => "last_3_months",
           "pages_fetched" => pages_fetched, "page_limit" => max_pages, "page_size" => 100,
           "pagination" => pagination,
           "total_history_known" => false,
           "retrieved" => positions.size, "unique_history_rows" => seen_ids.size,
           "excluded_without_close_time" => excluded_without_close_time,
+          "excluded_without_close_price" => excluded_without_close_price,
           "retrieved_period" => { "from" => positions.map { |row| row["opened_at"] }.min,
                                   "to" => positions.map { |row| row["closed_at"] }.max }
         } }
@@ -216,6 +226,14 @@ module ZeroXDA
           "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3),
           "leader_pnl_ratio" => decimal(row, "pnlRatio")
         }
+      end
+
+      # Every history row with a close time, priced or not: what confirms that a position closed.
+      def close(row, id)
+        closed = Integer(field(row, "closeTime", /\A\d{13}\z/), 10)
+        price = optional_decimal(row, "closeAvgPx")
+        raise Error, "OKX position price is not positive" if price && !BigDecimal(price).positive?
+        { "sub_position_id" => id, "closed_at_ms" => closed, "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3), "close_price" => price }
       end
 
       def current_position(row, unique_code)

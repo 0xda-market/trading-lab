@@ -82,6 +82,19 @@ class OkxPositionsTest < Minitest::Test
     assert_raises(Lead::Error) { wrong.position_history(CODE) }
   end
 
+  def test_every_row_with_a_close_time_is_a_close_and_one_without_a_price_is_left_unpriced
+    api, = client([[row(1), row(2, closeAvgPx: ""), row(3, closeTime: "")]])
+    history = api.position_history(CODE)
+    assert_equal %w[1], history.fetch("positions").map { |item| item["sub_position_id"] }
+    assert_equal [["1", "28385.9"], ["2", nil]], history.fetch("closes").map { |item| item.values_at("sub_position_id", "close_price") }
+    assert_equal history.fetch("positions").first["closed_at"], history.fetch("closes").first["closed_at"]
+    assert_equal [1, 1], history.fetch("coverage").values_at("excluded_without_close_time", "excluded_without_close_price")
+    [{ closeAvgPx: "0" }, { closeAvgPx: "abc" }].each do |override|
+      bad, = client([[row(1, **override)]])
+      assert_raises(Lead::Error, override.inspect) { bad.position_history(CODE) }
+    end
+  end
+
   def test_open_rows_do_not_shorten_pagination_or_hide_conflicts
     full = (101..200).map { |id| row(id) }
     full[0] = row(101, closeTime: "")
