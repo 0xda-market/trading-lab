@@ -86,14 +86,10 @@ module ZeroXDA
         end
       end
 
-      # The configured traders, then subscribed ones, within capacity. If subscriptions cannot
-      # be read the configured list still runs.
+      # Keep independent sources available when any one source fails.
       def targets
-        wished = @subscribed.call.map(&:to_s).select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
-        (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) + screened + @outstanding.call).uniq
-      rescue *RETRYABLE => error
-        @log.call("lead watcher: subscriptions unavailable, watching the configured list only: #{error.message}")
-        @leaders
+        wished = followed_codes.select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
+        (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) + screened + outstanding).uniq
       end
 
       # The best traders of the latest screening, after the configured and subscribed ones. A screening
@@ -107,10 +103,18 @@ module ZeroXDA
 
       private
 
+      def outstanding
+        @outstanding.call
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: outstanding paper positions unavailable: #{error.message}")
+        []
+      end
+
       # Only traders somebody follows are checked for a losing streak: it costs a request.
       def followed_codes
         @subscribed.call.map(&:to_s)
-      rescue *RETRYABLE
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: subscriptions unavailable: #{error.message}")
         []
       end
 
