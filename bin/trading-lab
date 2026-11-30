@@ -137,7 +137,43 @@ def watch_leaders(argv)
   %w[INT TERM].each { |signal| trap(signal) { stopping = true } }
   subscriptions = lab::LeadWatchNotifications.new(store)
   lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
-                       quotes: lab::OkxQuotes.new, subscribed: -> { subscriptions.subscribed_traders }, stop: -> { stopping }).run(once: options[:once] == true)
+                       quotes: lab::OkxQuotes.new, subscribed: -> { subscriptions.subscribed_traders },
+                       screened: -> { lab::LeadScreenStore.new(store).chosen(limit: lab::LeadWatcher::MAX_SCREENED) },
+                       stop: -> { stopping }).run(once: options[:once] == true)
+end
+
+# Read-only: replays the recent closed positions of the leaderboard's traders as a follower would have
+# copied them and keeps those whose follower would have earned. The watcher then follows the best of them.
+def screen_leaders(argv)
+  require_relative "../lib/zero_x_da/trading_lab/lead_screener"
+  require_relative "../lib/zero_x_da/trading_lab/lead_screen_store"
+  lab = ZeroXDA::TradingLab
+  options = { candidates: 50, every_hours: 24 }
+  parser = OptionParser.new do |p|
+    p.banner = "Usage: trading-lab screen-leaders [options]"
+    p.on("--candidates INTEGER", Integer, "traders taken from the leaderboard (1..#{lab::LeadScreener::MAX_CANDIDATES}, default 50)") { |value| options[:candidates] = value }
+    p.on("--every-hours INTEGER", Integer, "pause between screenings (default 24, minimum 1)") { |value| options[:every_hours] = value }
+    p.on("--once", "screen once and exit") { options[:once] = true }
+  end
+  parser.parse!(argv)
+  raise ArgumentError, "unexpected arguments" unless argv.empty?
+  raise ArgumentError, "every-hours must be at least 1" unless options[:every_hours] >= 1
+  store = lab::ResearchStore.from_env
+  raise ArgumentError, "#{lab::ResearchStore::URL_VARIABLE} is not set" unless store
+  store.migrate!
+  stopping = false
+  %w[INT TERM].each { |signal| trap(signal) { stopping = true } }
+  screener = lab::LeadScreener.new(leaders: lab::OkxLeadTraders.coordinated(store.independent_connection))
+  screens = lab::LeadScreenStore.new(store)
+  until stopping
+    screening = screener.call(candidates: options[:candidates], stop: -> { stopping })
+    unless stopping
+      id = screens.record(screening)
+      warn "lead screener: screening #{id}: #{screening['results'].count { |item| item['passed'] }} of #{screening['results'].size} passed"
+    end
+    break if options[:once]
+    (options[:every_hours] * 3600).times { break if stopping; sleep(1) }
+  end
 end
 
 command = ARGV.shift
@@ -149,7 +185,8 @@ begin
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
   when "watch-leaders" then watch_leaders(ARGV)
-  else raise ArgumentError, "expected replay PATH, okx-leaders, migrate, collect-okx, collect-telegram or watch-leaders"
+  when "screen-leaders" then screen_leaders(ARGV)
+  else raise ArgumentError, "expected replay PATH, okx-leaders, migrate, collect-okx, collect-telegram, watch-leaders or screen-leaders"
   end
 rescue ArgumentError, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT => error
   warn "#{command || 'trading-lab'} error: #{error.message}"
