@@ -3,7 +3,9 @@
 # frozen_string_literal: true
 
 require "time"
+require "bigdecimal"
 require_relative "lead_watch_notifications"
+require_relative "lead_watch_store"
 
 module ZeroXDA
   module TradingLab
@@ -12,6 +14,8 @@ module ZeroXDA
     class PrismWatch
       S = ResearchStore::SCHEMA
       KIND = "trading.lead-opening"
+      CLOSE_KIND = "trading.lead-close"
+      STREAK_KIND = "trading.lead-loss-streak"
       DECISIONS = %w[observe skip paper_review].freeze
 
       class Conflict < StandardError; end
@@ -20,28 +24,19 @@ module ZeroXDA
         @store = store
       end
 
-      def pending(limit:)
-        LeadWatchNotifications.new(@store).pending(limit: limit, opening: true).map do |notification|
-          id = notification.fetch("id")
-          {
-            "notification_id" => id,
-            "owner_ref" => notification.fetch("owner_ref"),
-            "expires_at" => timestamp(Time.parse(notification.fetch("created_at")) + LeadWatchNotifications::DELIVERY_WINDOW_SECONDS),
-            "artifact" => {
-              "artifact_id" => "trading-lab-lead-opening-#{id}",
-              "artifact_kind" => KIND,
-              "payload" => {
-                "schema_version" => "trading-lab.lead-opening.v1",
-                "venue" => "OKX",
-                "trader_code" => notification.fetch("unique_code"),
-                "instrument" => notification.fetch("instrument"),
-                "side" => notification.fetch("side"),
-                "exchange_opened_at" => timestamp(Time.parse(notification.fetch("exchange_opened_at"))),
-                "observed_at" => timestamp(Time.parse(notification.fetch("observed_at"))),
-                "detection_lag_seconds" => notification.fetch("detection_lag_seconds")
-              }
-            }
-          }
+      # schema 1 is the original feed: openings only, with the fields the first Hub contract knows.
+      # schema 2 adds the trader's stake and the quote at the moment of the signal to openings, and
+      # carries confirmed closes and losing streaks; every payload names the trader's record.
+      def pending(limit:, schema: 1)
+        raise ArgumentError, "schema must be 1 or 2" unless [1, 2].include?(schema)
+        return pending_v1(limit) if schema == 1
+
+        notifications = LeadWatchNotifications.new(@store).pending(limit: limit, kinds: LeadWatchNotifications::PRISM_KINDS, wait_for_quote: true)
+        records = {}
+        notifications.map do |notification|
+          code = notification.fetch("unique_code")
+          record = (records[code] ||= LeadWatchStore.new(@store).record_summary(code))
+          envelope(notification, artifact_v2(notification, record))
         end
       end
 
@@ -89,6 +84,95 @@ module ZeroXDA
       end
 
       private
+
+      def pending_v1(limit)
+        LeadWatchNotifications.new(@store).pending(limit: limit, opening: true).map do |notification|
+          id = notification.fetch("id")
+          {
+            "notification_id" => id,
+            "owner_ref" => notification.fetch("owner_ref"),
+            "expires_at" => expiry(notification),
+            "artifact" => {
+              "artifact_id" => "trading-lab-lead-opening-#{id}",
+              "artifact_kind" => KIND,
+              "payload" => {
+                "schema_version" => "trading-lab.lead-opening.v1",
+                "venue" => "OKX",
+                "trader_code" => notification.fetch("unique_code"),
+                "instrument" => notification.fetch("instrument"),
+                "side" => notification.fetch("side"),
+                "exchange_opened_at" => timestamp(Time.parse(notification.fetch("exchange_opened_at"))),
+                "observed_at" => timestamp(Time.parse(notification.fetch("observed_at"))),
+                "detection_lag_seconds" => notification.fetch("detection_lag_seconds")
+              }
+            }
+          }
+        end
+      end
+
+      def envelope(notification, artifact)
+        { "notification_id" => notification.fetch("id"), "owner_ref" => notification.fetch("owner_ref"),
+          "expires_at" => expiry(notification), "artifact" => artifact }
+      end
+
+      def expiry(notification)
+        timestamp(Time.parse(notification.fetch("created_at")) + LeadWatchNotifications::DELIVERY_WINDOW_SECONDS)
+      end
+
+      def artifact_v2(notification, record)
+        id = notification.fetch("id")
+        case notification.fetch("kind")
+        when "opened"
+          { "artifact_id" => "trading-lab-lead-opening-#{id}", "artifact_kind" => KIND, "payload" => opening_v2(notification, record) }
+        when "closed"
+          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => notification.fetch("payload") }
+        else
+          { "artifact_id" => "trading-lab-lead-loss-streak-#{id}", "artifact_kind" => STREAK_KIND, "payload" => streak_v2(notification, record) }
+        end
+      end
+
+      # The stake as OKX shows it, and the price a person acting on the news could have had: the
+      # contract's quote right after the lab saw the opening, crossed on the side a taker pays.
+      def opening_v2(notification, record)
+        side = notification.fetch("side")
+        { "schema_version" => "trading-lab.lead-opening.v2", "venue" => "OKX", "trader_code" => notification.fetch("unique_code"),
+          "instrument" => notification.fetch("instrument"), "side" => side,
+          "exchange_opened_at" => timestamp(Time.parse(notification.fetch("exchange_opened_at"))),
+          "observed_at" => timestamp(Time.parse(notification.fetch("observed_at"))),
+          "detection_lag_seconds" => notification.fetch("detection_lag_seconds"),
+          "stake" => { "leverage" => text(notification["leverage"]), "margin" => text(notification["margin"]), "size" => text(notification["size"]),
+                       "open_price" => text(notification["open_price"]) },
+          "quote" => quote_v2(notification, side), "trader_record" => record }
+      end
+
+      def quote_v2(notification, side)
+        status = notification["quote_status"] || "missing"
+        quote = { "status" => status, "last" => nil, "bid" => nil, "ask" => nil, "entry_price" => nil, "entry_slippage_bps" => nil,
+                  "exchange_updated_at" => nil, "fetched_at" => nil }
+        return quote if status == "missing"
+
+        quote.merge!("last" => text(notification["quote_last"]), "bid" => text(notification["quote_bid"]), "ask" => text(notification["quote_ask"]),
+                     "exchange_updated_at" => notification["quote_exchange_updated_at"] && timestamp(Time.parse(notification["quote_exchange_updated_at"])),
+                     "fetched_at" => notification["quote_fetched_at"] && timestamp(Time.parse(notification["quote_fetched_at"])))
+        return quote unless status == "fresh" && quote["last"]
+
+        entry = BigDecimal((side == "long" ? quote["ask"] : quote["bid"]) || quote["last"])
+        traders = notification["open_price"] && BigDecimal(notification["open_price"].to_s)
+        quote["entry_price"] = entry.to_s("F")
+        quote["entry_slippage_bps"] = ((side == "long" ? entry / traders - 1 : 1 - entry / traders) * 10_000).round(1).to_s("F") if traders&.positive?
+        quote
+      end
+
+      def streak_v2(notification, record)
+        facts = notification.fetch("payload")
+        { "schema_version" => "trading-lab.lead-loss-streak.v1", "venue" => "OKX", "trader_code" => notification.fetch("unique_code"),
+          "losses" => facts.fetch("losses"), "last_closed_at" => facts.fetch("last_closed_at"), "pnl_ratios" => facts.fetch("pnl_ratios"),
+          "observed_at" => timestamp(Time.parse(notification.fetch("created_at"))), "trader_record" => record }
+      end
+
+      def text(value)
+        value.nil? ? nil : BigDecimal(value.to_s).to_s("F")
+      end
 
       def validate_owner!(owner)
         raise ArgumentError, "owner reference is invalid" unless LeadWatchNotifications::OWNER.match?(owner.to_s)

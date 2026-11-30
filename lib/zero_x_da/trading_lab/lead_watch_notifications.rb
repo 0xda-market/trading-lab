@@ -51,7 +51,29 @@ module ZeroXDA
         [true, "fresh"]
       end
 
-      KINDS = %w[opened loss_streak suggestion].freeze
+      KINDS = %w[opened closed loss_streak suggestion].freeze
+      # What the Prism feed carries (schema 2), and what the plain feed carries.
+      PRISM_KINDS = %w[opened closed loss_streak].freeze
+      PLAIN_KINDS = %w[loss_streak suggestion].freeze
+      # A close is news only while it is recent: OKX's closed history may lag, but not for long.
+      MAX_CLOSE_LAG_SECONDS = 1800
+      # How long a v2 opening waits for the quote the watcher keeps right after it before it is
+      # handed out without one.
+      QUOTE_GRACE_SECONDS = 20
+
+      # Whether a confirmed close may be announced. Pure. `event` is the `closed` event as stored.
+      def self.closing_eligible(event, observed_at:)
+        return [false, "not_a_close"] unless event["kind"] == "closed"
+        return [false, "hidden"] if event["hidden"] == true || event["hidden"] == "t"
+        return [false, "no_side"] if event["side"].nil?
+        return [false, "no_instrument"] if event["instrument"].nil?
+        closed = event["exchange_closed_at"]
+        return [false, "no_close_time"] if closed.nil?
+        lag = observed_at - Time.parse(closed.to_s)
+        return [false, "clock_anomaly"] if lag < -60
+        return [false, "late"] if lag > MAX_CLOSE_LAG_SECONDS
+        [true, "fresh"]
+      end
 
       # Queues `event` (just inserted with `event_id`) for every current subscriber of its
       # trader, inside the caller's transaction. Returns the number of notifications queued.
@@ -156,21 +178,31 @@ module ZeroXDA
       # trader; a `suggestion` is about a trader the owner does not follow yet. `subscribed`
       # says whether the owner follows the trader now, so a consumer can offer the right button.
       # A consumer acknowledges each one it handled.
-      def pending(limit: MAX_BATCH, opening: nil)
+      #
+      # `opening` keeps the original two views: true is openings only, false the plain feed
+      # (loss streaks and suggestions); `kinds` names the kinds outright. With `wait_for_quote`
+      # an opening is held back for QUOTE_GRACE_SECONDS until the watcher has kept its quote.
+      def pending(limit: MAX_BATCH, opening: nil, kinds: nil, wait_for_quote: false)
         raise ArgumentError, "limit must be 1..#{MAX_BATCH}" unless limit.is_a?(Integer) && (1..MAX_BATCH).cover?(limit)
+        kinds ||= opening.nil? ? KINDS : (opening ? %w[opened] : PLAIN_KINDS)
+        raise ArgumentError, "kinds must be among #{KINDS.join(', ')}" unless kinds.is_a?(Array) && (kinds - KINDS).empty?
         now = @clock.call
+        quote_deadline = wait_for_quote ? now - QUOTE_GRACE_SECONDS : now + 1
         @store.with do |db|
           db.exec_params(
             "SELECT n.id, n.kind, n.owner_ref, n.unique_code, n.payload, n.created_at, COALESCE(s.label, n.payload->>'label') AS label, " \
-            "s.owner_ref IS NOT NULL AS subscribed, e.sub_position_id, e.instrument, e.side, e.leverage, e.open_price, e.size, " \
-            "e.exchange_opened_at, e.observed_at, round(EXTRACT(EPOCH FROM e.observed_at - e.exchange_opened_at)::numeric, 3) AS detection_lag_seconds " \
+            "s.owner_ref IS NOT NULL AS subscribed, e.sub_position_id, e.instrument, e.side, e.leverage, e.open_price, e.size, e.margin, " \
+            "e.exchange_opened_at, e.observed_at, round(EXTRACT(EPOCH FROM e.observed_at - e.exchange_opened_at)::numeric, 3) AS detection_lag_seconds, " \
+            "q.status AS quote_status, q.reason AS quote_reason, q.last AS quote_last, q.bid AS quote_bid, q.ask AS quote_ask, " \
+            "q.exchange_updated_at AS quote_exchange_updated_at, q.fetched_at AS quote_fetched_at " \
             "FROM #{S}.lead_watch_notifications n LEFT JOIN #{S}.lead_position_events e ON e.id = n.event_id " \
+            "LEFT JOIN #{S}.lead_event_quotes q ON q.event_id = e.id " \
             "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \
             "LEFT JOIN #{S}.lead_watch_deliveries d ON d.notification_id = n.id " \
             "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL) " \
-            "AND ($3::boolean IS NULL OR (n.kind = 'opened') = $3) " \
+            "AND n.kind = ANY($3::text[]) AND (n.kind <> 'opened' OR q.event_id IS NOT NULL OR n.created_at < $4) " \
             "ORDER BY n.id LIMIT $2",
-            [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit, opening]
+            [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit, "{#{kinds.join(',')}}", quote_deadline.iso8601(6)]
           ).map { |row| row.merge("payload" => JSON.parse(row["payload"]), "subscribed" => row["subscribed"] == "t") }
         end
       end
@@ -185,7 +217,7 @@ module ZeroXDA
 
       # Records what the consumer did with each notification. Unknown ids are refused; an id
       # already acknowledged keeps its first outcome. Returns how many were newly recorded.
-      def acknowledge(acks, opening: nil)
+      def acknowledge(acks, opening: nil, kinds: nil)
         raise ArgumentError, "acks must be a list of 1..#{MAX_BATCH}" unless acks.is_a?(Array) && (1..MAX_BATCH).cover?(acks.size)
         rows = acks.map do |ack|
           raise ArgumentError, "each ack needs id and outcome" unless ack.is_a?(Hash) && (ack.keys - %w[id outcome]).empty?
@@ -195,9 +227,10 @@ module ZeroXDA
           [id, ack["outcome"]]
         end
         at = @clock.call.iso8601(6)
+        kinds ||= opening.nil? ? KINDS : (opening ? %w[opened] : PLAIN_KINDS)
         @store.with do |db|
           db.transaction do
-            known = db.exec_params("SELECT id FROM #{S}.lead_watch_notifications WHERE id = ANY($1::bigint[]) AND ($2::boolean IS NULL OR (kind = 'opened') = $2)", ["{#{rows.map(&:first).join(',')}}", opening])
+            known = db.exec_params("SELECT id FROM #{S}.lead_watch_notifications WHERE id = ANY($1::bigint[]) AND kind = ANY($2::text[])", ["{#{rows.map(&:first).join(',')}}", "{#{kinds.join(',')}}"])
                       .map { |row| Integer(row["id"], 10) }
             missing = rows.map(&:first) - known
             raise ArgumentError, "unknown notification #{missing.first}" unless missing.empty?

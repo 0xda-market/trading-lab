@@ -324,7 +324,7 @@ class LeadLossStreakTest < Minitest::Test
       3.times { lab.cycle }
       notes.unsubscribe(BOB, CODE)
 
-      handed = notes.pending(limit: 100)
+      handed = notes.pending(limit: 100, opening: false)
       assert_equal [ALICE], handed.map { |item| item["owner_ref"] }
       assert_equal "loss_streak", handed.first["kind"]
       assert_equal 2, handed.first["payload"]["losses"]
