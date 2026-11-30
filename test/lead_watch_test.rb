@@ -431,6 +431,39 @@ class LeadWatchTest < Minitest::Test
     end
   end
 
+  # Quotes without OKX: every instrument is fresh at one price, or unavailable when asked to be.
+  class FixedQuotes
+    attr_reader :asked
+
+    def initialize(status: "fresh")
+      @status = status
+      @asked = []
+    end
+
+    def quotes(instruments)
+      @asked << instruments
+      instruments.uniq.to_h { |name| [name, { "instrument" => name, "status" => @status, "last" => @status == "fresh" ? "100.5" : nil }] }
+    end
+  end
+
+  def test_the_positions_view_carries_the_quote_of_each_known_contract
+    with_database do
+      observe([], T0)
+      hidden = position(2, "hidden" => true, "instrument" => nil, "open_price" => nil, "size" => nil, "mark_price" => nil, "opened_at" => nil, "opened_at_ms" => nil)
+      observe([position(1), hidden, position(3, instrument: "ETH-USDT-SWAP")], T0 + 5)
+      quotes = FixedQuotes.new
+      status, body = call(Lab::HTTPApp.new(token: "test-secret", store: @store, market_quotes: quotes), "/v1/watch/leaders/positions")
+      assert_equal 200, status
+      by_id = body.dig("data", "positions").to_h { |item| [item["sub_position_id"], item["quote"]] }
+      assert_equal %w[BTC-USDT-SWAP 100.5], by_id["1"].values_at("instrument", "last")
+      assert_nil by_id["2"], "a contract OKX hides has no quote"
+      assert_equal "ETH-USDT-SWAP", by_id["3"]["instrument"]
+      assert_equal [%w[BTC-USDT-SWAP ETH-USDT-SWAP]], quotes.asked
+      _, down = call(Lab::HTTPApp.new(token: "test-secret", store: @store, market_quotes: FixedQuotes.new(status: "unavailable")), "/v1/watch/leaders/positions")
+      assert_equal ["unavailable", nil], down.dig("data", "positions").first["quote"].values_at("status", "last")
+    end
+  end
+
   def call(app, path, query: "", token: "test-secret")
     status, _, output = app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query,
                                  "HTTP_AUTHORIZATION" => "Bearer #{token}", "rack.input" => StringIO.new(""))
@@ -441,7 +474,7 @@ class LeadWatchTest < Minitest::Test
     with_database do
       observe([], T0)
       observe([position(1)], T0 + 5)
-      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, market_quotes: FixedQuotes.new)
       status, body = call(app, "/v1/watch/leaders/events", query: "kind=opened&limit=10")
       assert_equal 200, status
       assert_equal %w[1], body.dig("data", "events").map { |item| item["sub_position_id"] }
@@ -457,6 +490,7 @@ class LeadWatchTest < Minitest::Test
       assert_equal 422, call(app, "/v1/watch/leaders/status", query: "x=1").first
       status, body = call(app, "/v1/watch/leaders/positions", query: "unique_code=#{CODE}&status=open")
       assert_equal [200, [%w[1 open]]], [status, body.dig("data", "positions").map { |item| item.values_at("sub_position_id", "status") }]
+      assert_equal %w[BTC-USDT-SWAP fresh], body.dig("data", "positions").first["quote"].values_at("instrument", "status")
       assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "status=gone").first
       assert_equal 422, call(app, "/v1/watch/leaders/positions", query: "kind=opened").first
       assert_equal 503, call(Lab::HTTPApp.new(token: "test-secret", store: nil), "/v1/watch/leaders/events").first

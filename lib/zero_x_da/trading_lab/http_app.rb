@@ -16,6 +16,7 @@ require_relative "telegram_signal_store"
 require_relative "lead_watch_store"
 require_relative "lead_watch_notifications"
 require_relative "prism_watch"
+require_relative "okx_quotes"
 require_relative "deploy_environment"
 
 module ZeroXDA
@@ -31,6 +32,7 @@ module ZeroXDA
       REPLAY_PATH = "/v1/paper/replays"
       RUNS_PATH = "/v1/research/runs"
       MARKET_SESSIONS_PATH = "/v1/market/sessions"
+      MARKET_QUOTE_PATH = "/v1/market/quote"
       SIGNAL_RATINGS_PATH = "/v1/signals/telegram/ratings"
       SIGNAL_MESSAGES_PATH = "/v1/signals/telegram/messages"
       WATCH_EVENTS_PATH = "/v1/watch/leaders/events"
@@ -52,7 +54,7 @@ module ZeroXDA
       def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: nil, leaders_cache: LeaderboardCache.new,
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
-                     environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new)
+                     environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new, market_quotes: OkxQuotes.new)
         raise ArgumentError, "TRADING_LAB_SERVICE_TOKEN is required" if token.to_s.empty?
         @token = token.to_s
         # /health names the deployment target only when one was declared, so an operator can
@@ -63,6 +65,7 @@ module ZeroXDA
         @leaders_cache = leaders_cache
         @positions_cache = positions_cache
         @quotes = quotes
+        @market_quotes = market_quotes
         @copies_cache = copies_cache
         @store = store
         @copy_jobs = copy_jobs
@@ -77,7 +80,7 @@ module ZeroXDA
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
-                 ["GET", MARKET_SESSIONS_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
+                 ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
@@ -92,6 +95,7 @@ module ZeroXDA
         return stored_run(Integer(run_id, 10)) if run_id
         return stored_runs(env["QUERY_STRING"].to_s) if route.last == RUNS_PATH
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
+        return market_quote(env["QUERY_STRING"].to_s) if route.last == MARKET_QUOTE_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
         return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH, WATCH_POSITIONS_PATH].include?(route.last)
         return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
@@ -283,11 +287,27 @@ module ZeroXDA
         raise ArgumentError, "unique_code is invalid" unless code.nil? || OkxLeadTraders::UNIQUE_CODE.match?(code)
         limit = query.key?("limit") ? whole(query["limit"], "limit") : 100
         if path == WATCH_POSITIONS_PATH
-          return reply(200, status: "ok", data: { "positions" => store.positions(unique_code: code, status: query["status"], limit: limit) })
+          return reply(200, status: "ok", data: { "positions" => with_quotes(store.positions(unique_code: code, status: query["status"], limit: limit)) })
         end
         events = store.events(after: query.key?("after") ? whole(query["after"], "after") : 0,
                               limit: limit, unique_code: code, kind: query["kind"])
         reply(200, status: "ok", data: { "events" => events })
+      end
+
+      # Each position whose contract is known carries the current OKX quote of that contract; a
+      # position whose instrument OKX hides has `quote: null`. A quote that cannot be had is marked
+      # `unavailable` and never fails the view.
+      def with_quotes(positions)
+        quotes = @market_quotes.quotes(positions.filter_map { |position| position["instrument"] })
+        positions.map { |position| position.merge("quote" => position["instrument"] && quotes.fetch(position["instrument"])) }
+      end
+
+      # The current quote of one OKX instrument, with OKX's update time and its freshness.
+      def market_quote(raw_query)
+        return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
+        pairs = URI.decode_www_form(raw_query)
+        raise ArgumentError, "only instrument is accepted" unless pairs.size == 1 && pairs.first.first == "instrument"
+        reply(200, status: "ok", data: @market_quotes.quote(OkxQuotes.instrument(pairs.first.last)))
       end
 
       # One owner's subscriptions. The owner is an opaque reference (X-Trading-Watch-Owner, 64 hex)

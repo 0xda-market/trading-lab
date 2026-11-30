@@ -50,6 +50,7 @@ jobs:
           bundle exec ruby -Itest test/okx_positions_test.rb
           bundle exec ruby -Itest test/okx_candles_test.rb
           bundle exec ruby -Itest test/copy_quotes_test.rb
+          bundle exec ruby -Itest test/okx_quotes_test.rb
           bundle exec ruby -Itest test/research_store_test.rb
           bundle exec ruby -Itest test/market_collector_test.rb
           bundle exec ruby -Itest test/telegram_signals_test.rb
