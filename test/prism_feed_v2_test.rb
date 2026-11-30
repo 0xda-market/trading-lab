@@ -59,7 +59,7 @@ class PrismFeedV2Test < Minitest::Test
       @prices = prices
     end
 
-    def quotes(instruments)
+    def quotes(instruments, refresh: false)
       price = @prices.shift
       instruments.uniq.to_h do |name|
         [name, { "status" => "fresh", "reason" => nil, "last" => price, "bid" => price, "ask" => (BigDecimal(price) + 1).to_s("F"),
@@ -95,7 +95,7 @@ class PrismFeedV2Test < Minitest::Test
 
   # One position opens at base + 20 s (seen at base + 30), is gone at base + 90 and its close
   # (OKX time base + 85) is confirmed in the same cycle. Times are near now: the feed has a window.
-  def run_trade(base:, quotes: ScriptedQuotes.new(%w[101 120]), history: [{ "sub_position_id" => "1", "closed_at_ms" => 0, "closed_at" => nil, "close_price" => "112" }])
+  def run_trade(base:, quotes: ScriptedQuotes.new(%w[101 120 121]), history: [{ "sub_position_id" => "1", "closed_at_ms" => 0, "closed_at" => nil, "close_price" => "112" }])
     @base = base
     okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1)), reading(open_position(1)), reading, reading] },
                           { CODE => [history.map { |row| row.merge("closed_at_ms" => ((base + 85).to_f * 1000).to_i, "closed_at" => (base + 85).iso8601(3)) }] })
@@ -161,7 +161,7 @@ class PrismFeedV2Test < Minitest::Test
       @base = Time.now.utc - 100
       okx = ScriptedOkx.new({ CODE => [reading(open_position(1)), reading(open_position(1)), reading, reading] },
                             { CODE => [[{ "sub_position_id" => "1", "closed_at_ms" => ((@base + 80).to_f * 1000).to_i, "closed_at" => (@base + 80).iso8601(3), "close_price" => "90" }]] })
-      lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: ScriptedQuotes.new(%w[95]), interval_seconds: 15, subscribed: -> { [CODE] },
+      lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: ScriptedQuotes.new(%w[95 96]), interval_seconds: 15, subscribed: -> { [CODE] },
                                  clock: -> { @now }, sleeper: ->(_) {}, log: ->(_) {})
       [0, 30, 60, 90].each { |offset| @now = @base + offset; lab.cycle }
       payload = feed.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }.dig("artifact", "payload")
@@ -176,7 +176,7 @@ class PrismFeedV2Test < Minitest::Test
       @base = base
       okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1)), reading, reading] },
                             { CODE => [early.map { |row| row.merge("closed_at_ms" => ((base + 10).to_f * 1000).to_i, "closed_at" => (base + 10).iso8601(3)) }] })
-      lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: ScriptedQuotes.new(%w[101 120]), interval_seconds: 15,
+      lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: ScriptedQuotes.new(%w[101 120 121]), interval_seconds: 15,
                                  subscribed: -> { [CODE] }, clock: -> { @now }, sleeper: ->(_) {}, log: ->(_) {})
       [0, 30, 75, 90].each { |offset| @now = base + offset; lab.cycle }
       payload = feed.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }.dig("artifact", "payload")

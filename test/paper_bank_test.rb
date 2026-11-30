@@ -75,7 +75,8 @@ class PaperBankTest < Minitest::Test
     open = bank([trade(1, held: nil, status: "open", mark: "105")])
     assert_equal ["1005.0", "5.0", "0.0", "900.0"], open.values_at("equity", "unrealized_pnl", "realized_pnl", "cash")
     fallback = bank([trade(1, exit: nil, close: "104")])
-    assert_equal "4.0", fallback["realized_pnl"]
+    assert_equal ["900.0", "0.0", 0], fallback.values_at("cash", "realized_pnl", "trades_closed")
+    assert_equal "no_exit_quote", fallback["open_positions"].first["exit_status"]
     pending = bank([trade(1, exit: nil, status: "close_pending", mark: "103")])
     assert_equal [1, "3.0"], [pending["open_positions"].size, pending["unrealized_pnl"]], "no exit price yet: still open at the mark"
     reopened = bank([trade(1, status: "open", mark: "107")])
@@ -138,12 +139,32 @@ class PaperBankTest < Minitest::Test
       misses = {}
       2.times { |index| quote_events(@watch.observe(CHOSEN, [position(1, T0 + 50), position(2, T0 + 150)], T0 + 300 + index, complete: true, misses: misses), "110") }
 
+      assert_equal 0, Lab::PaperBankStore.new(@store).bank("test")["trades_closed"]
+      confirmed = @watch.confirm_close(CHOSEN, { "sub_position_id" => "3", "closed_at" => (T0 + 300).iso8601, "close_price" => "140" }, T0 + 320)
+      quote_events([confirmed], "110")
       result = Lab::PaperBankStore.new(@store).bank("test")
       assert_equal [1, "10.0", "1010.0"], result.values_at("trades_closed", "realized_pnl", "equity")
       assert_equal %w[3], result["recent_closes"].map { |item| item["sub_position_id"] }
       assert_nil Lab::PaperBankStore.new(@store).bank("nope")
       screened = Lab::PaperBankStore.new(@store).bank
       assert_equal ["screened", "1000.0", 10], [screened["name"], screened.dig("rules", "starting_cash"), screened.dig("rules", "chosen")]
+    end
+  end
+
+  def test_rotation_keeps_an_eligible_trader_until_confirmation
+    with_database do
+      now = Time.now.utc + 10
+      screens = Lab::LeadScreenStore.new(@store)
+      @watch.observe(CHOSEN, [], now, complete: true, misses: {})
+      screen(CHOSEN, now)
+      @watch.observe(CHOSEN, [position(3, now + 1)], now + 1, complete: true, misses: {})
+      screen(OTHER, now + 2)
+      assert_equal [CHOSEN], screens.outstanding_traders
+      misses = {}
+      2.times { |i| @watch.observe(CHOSEN, [], now + 3 + i, complete: true, misses: misses) }
+      assert_equal [CHOSEN], screens.outstanding_traders
+      @watch.confirm_close(CHOSEN, { "sub_position_id" => "3", "closed_at" => (now + 4).iso8601, "close_price" => "110" }, now + 5)
+      assert_empty screens.outstanding_traders
     end
   end
 

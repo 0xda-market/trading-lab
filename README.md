@@ -6,6 +6,12 @@ Deterministic, **paper-only** trade replay and research service for the existing
 **User interface:** the existing `0xda-market/webapp-core` hosted by `0xda-market/telegram-bot`; Trading Lab does not create a second UI.
 **Safety:** no live orders, account trading keys, wallet access, payment balance, exchange execution or production deployment.
 
+## Product direction
+
+Trading Lab should guide a person through a repeatable decision in Telegram first, then through the same decision in the Mini App and web. Before a paper entry, show the available price, the condition that invalidates the idea, and the planned loss at that exit in the user's currency, with costs and an allowance for worse execution. Let the person follow on paper, wait, or skip. After the exit, show what the follower could have earned after costs and which assumptions or missing observations affect the result.
+
+Accept uncertainty and take a measured step when the downside fits the experiment budget. Confidence is a reason to run a bounded experiment. Decisions to increase exposure require observed results under the follower's execution conditions.
+
 ## Run tests and CLI
 
 ```sh
@@ -263,7 +269,7 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab screen-
 
 **Paper bank.** `GET /v1/paper/bank` (bearer token) answers what "the lab takes 1000 USDT and puts it to work" would have done, on paper, from the bank's start: virtual money that follows the screener's choice live and never places an order.
 - The bank `screened` (migration 012) starts when its migration runs: 1000 USDT, 10% of equity per opening, at most 30% on one trader, OKX's 5 bps taker fee per side. Its rules are immutable; other rules are another bank with its own start.
-- It copies an opening when its trader was among the 10 best of the latest screening finished before the watcher saw it. The copy enters at the quote the watcher kept at the opening (the ask for a long, the bid for a short), leaves at the quote kept when the position was seen gone (OKX's close price when that quote is missing) and is unlevered, so it loses at most its stake. An opening without a fresh quote or a side, or one the cash or the trader cap cannot cover, is counted in `skipped` by reason.
+- It copies an opening when its trader was among the 10 best of the latest screening finished before the watcher saw it. The copy enters at the quote the watcher kept at the opening (the ask for a long, the bid for a short), leaves at the observed bid/ask on confirmation of the close (cash stays committed when that quote is missing) and is unlevered, so it loses at most its stake. An opening without a fresh quote or a side, or one the cash or the trader cap cannot cover, is counted in `skipped` by reason.
 - The answer: `equity`, `cash`, `return`, `realized_pnl`, `unrealized_pnl` (open copies at the trader's latest mark), wins and losses, `max_drawdown_realized`, open copies, the last 20 closes and the result per trader.
 - Nothing about the bank is stored but its rules: its state is computed from the watcher's events and quotes each time, so it cannot drift from the evidence.
 

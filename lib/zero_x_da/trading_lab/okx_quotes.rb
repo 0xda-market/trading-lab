@@ -45,10 +45,10 @@ module ZeroXDA
       end
 
       # Quotes for `instruments`, keyed by instrument. Every instrument gets an answer.
-      def quotes(instruments)
+      def quotes(instruments, refresh: false)
         names = instruments.map { |name| self.class.instrument(name) }.uniq
         tables = names.map { |name| type(name) }.uniq.to_h do |kind|
-          [kind, @cache.fetch(kind) { table(kind) }]
+          [kind, refresh ? table(kind) : @cache.fetch(kind) { table(kind) }]
         rescue OkxPublic::RateLimited
           [kind, :upstream_rate_limited]
         rescue OkxPublic::TransientError
@@ -73,9 +73,8 @@ module ZeroXDA
       # Every ticker of one instrument type, validated row by row: a malformed row makes only that
       # instrument unavailable, never another one's price.
       def table(kind)
-        fetched_at = @clock.call
         rows = @okx.data(PATH, { "instType" => kind }, retry_transient: true)
-        { fetched_at: fetched_at, rows: rows.each_with_object({}) { |row, table| table[row["instId"]] = row if row["instId"].is_a?(String) } }
+        { fetched_at: @clock.call, rows: rows.each_with_object({}) { |row, table| table[row["instId"]] = row if row["instId"].is_a?(String) } }
       end
 
       def serve(name, table, now)

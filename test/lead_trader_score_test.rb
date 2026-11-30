@@ -117,7 +117,7 @@ class LeadTraderScoreTest < Minitest::Test
       @asked = []
     end
 
-    def quotes(instruments)
+    def quotes(instruments, refresh: false)
       @asked << instruments
       price = @prices.shift
       instruments.uniq.to_h do |name|
@@ -175,7 +175,7 @@ class LeadTraderScoreTest < Minitest::Test
       lab = watcher(okx, quotes)
       8.times { lab.cycle }
 
-      assert_equal [["BTC-USDT-SWAP"], ["BTC-USDT-SWAP"]], quotes.asked, "only the opening and the disappearance of a known contract are quoted"
+      assert_equal Array.new(3) { ["BTC-USDT-SWAP"] }, quotes.asked
       card = @watch.scorecard(CODE)
       assert_equal [2, 1, { "no_entry_quote" => 1 }, "insufficient_data"], card.values_at("trades_closed", "trades_measured", "unmeasured", "verdict")
       measured = card["recent_trades"].find { |item| item["sub_position_id"] == "1" }
@@ -193,7 +193,7 @@ class LeadTraderScoreTest < Minitest::Test
       lab = watcher(okx, ScriptedQuotes.new([nil, "110"]))
       4.times { lab.cycle }
       rows = @store.with { |db| db.exec("SELECT status, reason, fetched_at FROM trading_lab.lead_event_quotes ORDER BY event_id").to_a }
-      assert_equal [%w[unavailable upstream_unavailable], ["fresh", nil]], rows.map { |row| row.values_at("status", "reason") }
+      assert_equal [%w[unavailable upstream_unavailable], ["fresh", nil], %w[unavailable upstream_unavailable]], rows.map { |row| row.values_at("status", "reason") }
       refute_nil rows.first["fetched_at"], "the lab's clock stands for a fetch time OKX never gave"
       assert_equal({ "no_entry_quote" => 1 }, @watch.scorecard(CODE)["unmeasured"])
     end
