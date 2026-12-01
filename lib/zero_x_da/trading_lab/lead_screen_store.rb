@@ -4,7 +4,7 @@
 
 require "json"
 require_relative "research_store"
-require_relative "lead_screener"
+require_relative "lead_holdout"
 
 module ZeroXDA
   module TradingLab
@@ -41,7 +41,7 @@ module ZeroXDA
       end
 
       # The latest screening with its traders, those that passed first by rank; nil before the first.
-      # `holdout` sums up every trader of the screening, whatever the limit (LeadScreener.holdout).
+      # `holdout` sums up every trader of the screening, whatever the limit (LeadHoldout.summary).
       def latest(limit: MAX_LIMIT)
         raise ArgumentError, "limit must be 1..#{MAX_LIMIT}" unless limit.is_a?(Integer) && (1..MAX_LIMIT).cover?(limit)
         @store.with do |db|
@@ -53,7 +53,7 @@ module ZeroXDA
           ).map { |row| row.merge("passed" => row["passed"] == "t", "rank" => row["rank"] && Integer(row["rank"], 10), "metrics" => JSON.parse(row["metrics"])) }
           screening.merge("id" => Integer(screening.fetch("id"), 10), "options" => JSON.parse(screening.fetch("options")),
                           "candidates" => Integer(screening.fetch("candidates"), 10), "passed" => Integer(screening.fetch("passed"), 10),
-                          "holdout" => LeadScreener.holdout(results), "results" => results.first(limit))
+                          "holdout" => LeadHoldout.summary(results), "results" => results.first(limit))
         end
       end
 

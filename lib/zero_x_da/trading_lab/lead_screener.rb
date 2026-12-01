@@ -7,6 +7,7 @@ require "time"
 require_relative "okx_lead_traders"
 require_relative "copy_replay"
 require_relative "copy_quotes"
+require_relative "lead_holdout"
 
 module ZeroXDA
   module TradingLab
@@ -19,7 +20,7 @@ module ZeroXDA
     # window is held out. The earlier part alone decides whether a trader is selected and how he ranks;
     # the later part, which that decision never saw, can only veto him: his follower must have earned
     # there too. What the later parts returned to the followers of the selected traders is the
-    # screening's own measure of how well its choice carries forward (LeadScreener.holdout).
+    # screening's own measure of how well its choice carries forward (LeadHoldout.summary).
     # For that measure to mean anything, nothing after the cut may reach the earlier part: it is
     # divided off by timestamps, quoted on its own and marked only with bars complete at the cut.
     #
@@ -41,16 +42,14 @@ module ZeroXDA
       MIN_PERIOD_DAYS = 7
       # Drawdown below this does not make a score infinite.
       DRAWDOWN_FLOOR = BigDecimal("0.02")
-      # The latest tenths of the replayed positions, by count, that the selection never sees.
-      HOLDOUT_TENTHS = 3
-      # Fewer copies than this in the later part confirm nothing, so the trader is not passed.
-      HOLDOUT_MIN_COPIED = 10
-      HOLDOUT = { "share" => "0.#{HOLDOUT_TENTHS}", "min_copied" => HOLDOUT_MIN_COPIED }.freeze
+      # How much of a window is held out and how many copies the later part needs (LeadHoldout).
+      HOLDOUT_TENTHS = LeadHoldout::TENTHS
+      HOLDOUT_MIN_COPIED = LeadHoldout::MIN_COPIED
+      HOLDOUT = LeadHoldout::RULE
       LEADER_PAGE = 20
       MAX_CANDIDATES = 100
       REASONS = %w[too_few_trades not_replicable too_short follower_loses drawdown_too_deep holdout_too_few holdout_loses
                    too_active_to_quote unavailable].freeze
-      HOLDOUT_REASONS = %w[holdout_too_few holdout_loses].freeze
 
       # The longest an exit fill can start after the leader's close plus the delay (see CopyQuotes).
       FILL_WAIT_MS = CopyQuotes::FILL_MS * CopyQuotes::TOLERANCE_BARS
@@ -96,25 +95,6 @@ module ZeroXDA
                    elsif !BigDecimal(holdout.fetch("follower_return")).positive? then "holdout_loses"
                    end
         [reason.nil?, reason, score, assess(whole).last.merge("selection" => selection, "holdout" => holdout, "split" => counts)]
-      end
-
-      # What the later parts say about the choice the earlier parts made, over one screening's
-      # results: of the traders the earlier part selected and of those it turned down, how many had
-      # enough later copies to measure, on how many of them the follower earned there, and the
-      # average of his later returns. Pure; nil for a screening made before parts were kept.
-      def self.holdout(results)
-        judged = results.select { |item| item.dig("metrics", "holdout") }
-        return nil if judged.empty?
-        selected, turned_down = judged.partition { |item| item["passed"] || HOLDOUT_REASONS.include?(item["reason"]) }
-        side = lambda do |items|
-          returns = items.filter_map do |item|
-            later = item.dig("metrics", "holdout")
-            BigDecimal(later.fetch("follower_return")) if later.fetch("copied") >= HOLDOUT_MIN_COPIED
-          end
-          { "traders" => items.size, "measured" => returns.size, "follower_earned" => returns.count(&:positive?),
-            "average_return" => returns.empty? ? nil : (returns.sum / returns.size).round(6).to_s("F") }
-        end
-        HOLDOUT.merge("selected" => side.call(selected), "confirmed" => judged.count { |item| item["passed"] }, "not_selected" => side.call(turned_down))
       end
 
       # Whether one replay passes, and its score. Pure. Returns [passed, reason, score, metrics].

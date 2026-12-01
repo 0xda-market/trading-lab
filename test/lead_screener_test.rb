@@ -108,6 +108,19 @@ class LeadScreenerTest < Minitest::Test
     assert_equal [false, "too_few_trades"], Screener.judge(*replayed(history(3, move: 2))).first(2)
   end
 
+  def test_a_window_needs_34_positions_for_a_trader_to_pass
+    assert_equal [false, "holdout_too_few", 24, 9], Screener.judge(*replayed(history(33, move: 2))).then { |judged| judged.first(2) + judged.last["split"].values_at("selection", "holdout") },
+                 "three tenths of 33, rounded down, is 9 later positions"
+    assert_equal [true, nil, 24, 10], Screener.judge(*replayed(history(34, move: 2))).then { |judged| judged.first(2) + judged.last["split"].values_at("selection", "holdout") }
+    held = history(34, move: 2).then { |positions| positions.each_with_index.map { |position, index| index < 5 ? position.merge("closed_at_ms" => positions.last["opened_at_ms"]) : position } }
+    assert_equal [false, "too_few_trades", 19, 10], Screener.judge(*replayed(held)).then { |judged| judged.first(2) + judged.last["split"].values_at("selection", "holdout") },
+                 "five of the 24 still held at the cut leave 19 earlier copies"
+    tied = history(33, move: 2).tap { |positions| positions[23] = positions[23].merge("opened_at_ms" => positions[24]["opened_at_ms"], "closed_at_ms" => positions[24]["closed_at_ms"]) }
+    assert_equal [true, 23, 10], Screener.judge(*replayed(tied)).then { |judged| [judged.first] + judged.last["split"].values_at("selection", "holdout") },
+                 "a position opened in the very millisecond of the cut is a later one too"
+    assert_equal [35, 15], Screener.split(history(50, move: 2), 75_000)["counts"].values_at("selection", "holdout"), "the parts of the 50 fallback"
+  end
+
   def test_the_later_parts_measure_the_choice_the_earlier_parts_made
     a, b, c, d, e = codes(5)
     leaders = FakeLeaders.new([a, b, c, d, e].map { |code| trader(code) },
@@ -122,13 +135,31 @@ class LeadScreenerTest < Minitest::Test
     assert_equal %w[follower_loses too_few_trades], [by_code[d]["reason"], by_code[e]["reason"]]
 
     later = ->(code) { BigDecimal(by_code[code].dig("metrics", "holdout", "follower_return")) }
-    held = Screener.holdout(screening["results"])
+    held = Lab::LeadHoldout.summary(screening["results"])
     assert_equal ["0.3", 10, 2], held.values_at("share", "min_copied", "confirmed")
     assert_equal({ "traders" => 3, "measured" => 3, "follower_earned" => 2, "average_return" => ((later[a] + later[b] + later[c]) / 3).round(6).to_s("F") }, held["selected"])
     assert_equal({ "traders" => 2, "measured" => 1, "follower_earned" => 1, "average_return" => later[d].round(6).to_s("F") }, held["not_selected"],
                  "a trader with too few later copies is counted, not averaged")
-    assert_nil Screener.holdout([{ "passed" => true, "reason" => nil, "metrics" => { "follower_return" => "0.1" } }]), "a screening kept before parts were"
-    assert_nil Screener.holdout([{ "passed" => false, "reason" => "unavailable", "metrics" => {} }])
+    assert_nil Lab::LeadHoldout.summary([{ "passed" => true, "reason" => nil, "metrics" => { "follower_return" => "0.1" } }]), "a screening kept before parts were"
+    assert_nil Lab::LeadHoldout.summary([{ "passed" => false, "reason" => "unavailable", "metrics" => {} }])
+
+    average = ((later[a] + later[b] + later[c]) / 3).round(6).to_s("F")
+    assert_equal "selected on the earlier part 3 (2 of 3 measured earned later, average later return #{average}); " \
+                 "not selected 2 (1 of 1 measured earned later, average later return #{later[d].round(6).to_s('F')})", Lab::LeadHoldout.line(held)
+  end
+
+  def test_a_side_nobody_was_measured_on_is_not_logged_as_a_result
+    few = Lab::LeadHoldout.summary(screener(FakeLeaders.new([trader("A" * 16)], "A" * 16 => history(32, move: 2))).call(candidates: 1)["results"])
+    assert_equal [{ "traders" => 1, "measured" => 0, "follower_earned" => 0, "average_return" => nil }, 0], [few["selected"], few.dig("not_selected", "traders")]
+    assert_equal "selected on the earlier part 1 (none with enough later copies to measure); not selected 0", Lab::LeadHoldout.line(few)
+    refute_match(/0 of 0|return\s*-?$/, Lab::LeadHoldout.line(few))
+  end
+
+  def test_serving_a_kept_screening_loads_neither_the_screener_nor_the_replay
+    library = File.expand_path("../lib/zero_x_da/trading_lab", __dir__)
+    script = "require '#{library}/lead_screen_store'; " \
+             "print %i[LeadScreenStore LeadHoldout LeadScreener CopyReplay CopyQuotes].select { |name| ZeroXDA::TradingLab.const_defined?(name) }.join(' ')"
+    assert_equal "LeadScreenStore LeadHoldout", IO.popen([RbConfig.ruby, "-W0", "-e", script], &:read)
   end
 
   # --- nothing after the cut reaches the earlier part ----------------------------------------------
