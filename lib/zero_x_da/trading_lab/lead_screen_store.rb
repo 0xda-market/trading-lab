@@ -4,6 +4,7 @@
 
 require "json"
 require_relative "research_store"
+require_relative "lead_holdout"
 
 module ZeroXDA
   module TradingLab
@@ -40,6 +41,7 @@ module ZeroXDA
       end
 
       # The latest screening with its traders, those that passed first by rank; nil before the first.
+      # `holdout` sums up every trader of the screening, whatever the limit (LeadHoldout.summary).
       def latest(limit: MAX_LIMIT)
         raise ArgumentError, "limit must be 1..#{MAX_LIMIT}" unless limit.is_a?(Integer) && (1..MAX_LIMIT).cover?(limit)
         @store.with do |db|
@@ -47,10 +49,11 @@ module ZeroXDA
           next nil unless screening
           results = db.exec_params(
             "SELECT unique_code, nickname, passed, rank, reason, score, metrics FROM #{S}.lead_screening_results WHERE screening_id = $1 " \
-            "ORDER BY passed DESC, rank NULLS LAST, unique_code LIMIT $2", [screening.fetch("id"), limit]
+            "ORDER BY passed DESC, rank NULLS LAST, unique_code", [screening.fetch("id")]
           ).map { |row| row.merge("passed" => row["passed"] == "t", "rank" => row["rank"] && Integer(row["rank"], 10), "metrics" => JSON.parse(row["metrics"])) }
           screening.merge("id" => Integer(screening.fetch("id"), 10), "options" => JSON.parse(screening.fetch("options")),
-                          "candidates" => Integer(screening.fetch("candidates"), 10), "passed" => Integer(screening.fetch("passed"), 10), "results" => results)
+                          "candidates" => Integer(screening.fetch("candidates"), 10), "passed" => Integer(screening.fetch("passed"), 10),
+                          "holdout" => LeadHoldout.summary(results), "results" => results.first(limit))
         end
       end
 

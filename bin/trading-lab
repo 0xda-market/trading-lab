@@ -171,6 +171,8 @@ def screen_leaders(argv)
     unless stopping
       id = screens.record(screening)
       warn "lead screener: screening #{id}: #{screening['results'].count { |item| item['passed'] }} of #{screening['results'].size} passed"
+      held = lab::LeadHoldout.summary(screening["results"])
+      warn "lead screener: screening #{id}: #{lab::LeadHoldout.line(held)}" if held
     end
     break if options[:once]
     (options[:every_hours] * 3600).times { break if stopping; sleep(1) }
