@@ -89,6 +89,64 @@ class LeadWatchNotificationsTest < Minitest::Test
     @watch.observe(code, positions, at, complete: true, misses: @misses[code])
   end
 
+  def test_position_watches_are_owner_scoped_and_survive_unfollowing_the_trader
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Trader")
+      observe([position(1)], T0)
+      assert_empty @notes.position_watches(ALICE)
+      assert_nil @notes.position_watch(BOB, CODE, "1", remove: false)
+      2.times { assert @notes.position_watch(ALICE, CODE, "1", remove: false) }
+      assert_equal ["1"], @notes.position_watches(ALICE).map { |row| row["sub_position_id"] }
+      assert_empty @notes.position_watches(BOB)
+      @notes.unsubscribe(ALICE, CODE)
+      assert_includes @notes.subscribed_traders, CODE
+      assert @notes.position_watch(ALICE, CODE, "1", remove: true)["removed"]
+      assert_empty @notes.subscribed_traders
+    end
+  end
+
+  def test_an_owner_cannot_hold_more_position_watches_than_subscriptions_and_a_known_one_stays_idempotent
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Trader")
+      positions = (1..Notes::MAX_SUBSCRIPTIONS_PER_OWNER + 1).map { |id| position(id) }
+      observe(positions, T0)
+      positions.first(Notes::MAX_SUBSCRIPTIONS_PER_OWNER).each { |item| assert @notes.position_watch(ALICE, CODE, item["sub_position_id"], remove: false) }
+      error = assert_raises(Notes::Limit) { @notes.position_watch(ALICE, CODE, positions.last["sub_position_id"], remove: false) }
+      assert_equal "position_watch_limit", error.message
+      assert @notes.position_watch(ALICE, CODE, "1", remove: false), "a watch already held is not a new one"
+      assert @notes.position_watch(ALICE, CODE, "1", remove: true)["removed"]
+      assert @notes.position_watch(ALICE, CODE, positions.last["sub_position_id"], remove: false), "a freed place can be taken"
+    end
+  end
+
+  def test_a_position_the_exchange_never_confirmed_closed_no_longer_holds_its_trader
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Trader")
+      observe([position(1)], T0)
+      assert @notes.position_watch(ALICE, CODE, "1", remove: false)
+      @notes.unsubscribe(ALICE, CODE)
+      assert_equal [CODE], @notes.subscribed_traders
+      @store.with { |db| db.exec_params("UPDATE trading_lab.lead_position_states SET status = 'close_unconfirmed', disappeared_at = now() WHERE unique_code = $1", [CODE]) }
+      assert_empty @notes.subscribed_traders
+    end
+  end
+
+  def test_a_trader_held_only_by_a_position_watch_counts_against_the_watch_capacity
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Trader")
+      observe([position(1)], T0)
+      @notes.position_watch(ALICE, CODE, "1", remove: false)
+      @notes.unsubscribe(ALICE, CODE)
+      @store.with do |db|
+        (Notes::MAX_SUBSCRIBED_TRADERS - 1).times do |index|
+          db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'x', now())",
+                         [format("%064x", index + 1), format("%016d", index + 1)])
+        end
+      end
+      assert_equal "watch_capacity", assert_raises(Notes::Limit) { @notes.subscribe(BOB, OTHER, "Other") }.message
+    end
+  end
+
   def test_a_fresh_opening_reaches_its_subscribers_once_and_only_them
     with_database do
       assert_equal 0, @notes.subscribe(ALICE, CODE, "Fixed-Explorer-Auto")["hidden_positions"]
