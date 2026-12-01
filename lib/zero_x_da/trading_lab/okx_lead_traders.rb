@@ -24,6 +24,9 @@ module ZeroXDA
       STATS_PATH = "/api/v5/copytrading/public-stats"
       # OKX lastDays code for the last 90 days, the window the leaderboard ranks by.
       LAST_90_DAYS = "3"
+      # OKX lastDays codes of the windows a person is shown: 7, 30 and 90 days.
+      WINDOWS = { "7d" => "1", "30d" => "2", "90d" => "3" }.freeze
+      LAST_POSITION_ROWS = 10
       MAX_POSITION_PAGES = 3
       SUB_POSITION_ID = /\A\d{1,24}\z/
       INSTRUMENT = /\A[A-Z0-9]{1,20}-[A-Z0-9]{2,10}-SWAP\z/
@@ -195,7 +198,54 @@ module ZeroXDA
         raise
       end
 
+      # What a person is shown about a trader after following him: the return and the PnL (USDT)
+      # over 7, 30 and 90 days, and his latest position (the one opened last) with its result. From
+      # the public pnl and history endpoints, no credentials. With `windows: false` only the latest
+      # position is read, one request. A part OKX cannot give is nil and named in `unavailable`.
+      def trader_activity(unique_code, windows: true)
+        raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
+        code = unique_code.to_s
+        unavailable = {}
+        part = lambda do |name, &read|
+          read.call
+        rescue OkxPublic::RateLimited
+          unavailable[name] = "upstream_rate_limited"
+          nil
+        rescue OkxPublic::TransientError
+          unavailable[name] = "upstream_unavailable"
+          nil
+        rescue OkxPublic::Error
+          unavailable[name] = "upstream_data_error"
+          nil
+        end
+        last = part.call("last_position") { last_position(code) }
+        ranges = windows ? WINDOWS.to_h { |name, days| [name, part.call("window_#{name}") { window(code, days) }] } : nil
+        { "unique_code" => code, "last_position" => last, "windows" => ranges, "unavailable" => unavailable }
+      end
+
       private
+
+      # Cumulative PnL and return as of the latest day of one OKX window.
+      def window(code, days)
+        rows = @okx.data(PNL_PATH, { "instType" => "SWAP", "uniqueCode" => code, "lastDays" => days }, retry_transient: true)
+        latest = rows.max_by { |row| Integer(field(row, "beginTs", /\A\d{13}\z/), 10) }
+        latest && { "pnl" => decimal(latest, "pnl"), "pnl_ratio" => decimal(latest, "pnlRatio"), "as_of" => millis(latest, "beginTs") }
+      end
+
+      # The position opened last among the newest history rows. A row without a close time is still
+      # open and its result is not final.
+      def last_position(code)
+        rows = @okx.data(POSITIONS_PATH, { "instType" => "SWAP", "uniqueCode" => code, "limit" => LAST_POSITION_ROWS.to_s }, retry_transient: true)
+        row = rows.select { |item| item["uniqueCode"] == code }.max_by { |item| Integer(field(item, "openTime", /\A\d{13}\z/), 10) }
+        return nil unless row
+        side = row["posSide"]
+        side = BigDecimal(decimal(row, "subPos")).negative? ? "short" : "long" if side == "net"
+        raise Error, "OKX posSide is invalid" unless %w[long short].include?(side)
+        closed = row["closeTime"].to_s.empty?
+        { "instrument" => field(row, "instId", INSTRUMENT), "side" => side, "status" => closed ? "open" : "closed",
+          "opened_at" => millis(row, "openTime"), "closed_at" => closed ? nil : millis(row, "closeTime"),
+          "pnl_usdt" => decimal(row, "pnl"), "pnl_ratio" => decimal(row, "pnlRatio") }
+      end
 
       def get(path, query)
         @okx.get(path, query)
