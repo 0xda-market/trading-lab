@@ -29,6 +29,13 @@ module ZeroXDA
       # opening a quarter of an hour late would be the stale alert the policy exists to prevent.
       DELIVERY_WINDOW_SECONDS = 900
       MAX_SUBSCRIPTIONS_PER_OWNER = 20
+      # A position stops being watched once it is closed, and also when the exchange never confirmed
+      # the close (`close_unconfirmed` is final), so neither keeps a trader on the watcher's list.
+      WATCHED_POSITION = "p.status NOT IN ('closed', 'close_unconfirmed')"
+      # Every trader the watcher must follow: subscribed to, or holding a position someone still watches.
+      TRACKED_TRADERS = "SELECT unique_code FROM #{S}.lead_watch_subscriptions UNION " \
+                        "SELECT w.unique_code FROM #{S}.position_watches w " \
+                        "JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id) WHERE #{WATCHED_POSITION}".freeze
       MAX_SUBSCRIBED_TRADERS = 50
       MAX_BATCH = 100
       LABEL = /\A[[:print:]]{1,64}\z/
@@ -141,8 +148,8 @@ module ZeroXDA
             unless existing
               mine = Integer(db.exec_params("SELECT count(*) FROM #{S}.lead_watch_subscriptions WHERE owner_ref = $1", [owner]).first["count"], 10)
               raise Limit, "subscription_limit" if mine >= MAX_SUBSCRIPTIONS_PER_OWNER
-              known = db.exec_params("SELECT 1 FROM #{S}.lead_watch_subscriptions WHERE unique_code = $1 LIMIT 1", [unique_code]).ntuples.positive?
-              traders = Integer(db.exec_params("SELECT count(DISTINCT unique_code) FROM #{S}.lead_watch_subscriptions", []).first["count"], 10)
+              known = db.exec_params("SELECT 1 FROM (#{TRACKED_TRADERS}) t WHERE unique_code = $1 LIMIT 1", [unique_code]).ntuples.positive?
+              traders = Integer(db.exec("SELECT count(*) FROM (#{TRACKED_TRADERS}) t").first["count"], 10)
               raise Limit, "watch_capacity" if !known && traders >= MAX_SUBSCRIBED_TRADERS
             end
             db.exec_params(
@@ -182,19 +189,32 @@ module ZeroXDA
             removed = db.exec_params("DELETE FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", params)
             next { "removed" => removed.cmd_tuples.positive? }
           end
-          db.exec_params(<<~SQL, params + [@clock.call.iso8601(6)]).first
-            INSERT INTO #{S}.position_watches (owner_ref, unique_code, sub_position_id)
-            SELECT s.owner_ref, p.unique_code, p.sub_position_id
-            FROM #{S}.lead_position_states p
-            JOIN #{S}.lead_watch_subscriptions s USING (unique_code)
-            WHERE s.owner_ref=$1 AND p.unique_code=$2 AND p.sub_position_id=$3
-              AND p.status='open' AND NOT p.hidden
-              AND p.last_seen_at BETWEEN $4::timestamptz - interval '10 minutes' AND $4::timestamptz
-            FOR SHARE OF p, s
-            ON CONFLICT (owner_ref, unique_code, sub_position_id)
-              DO UPDATE SET unique_code=EXCLUDED.unique_code
-            RETURNING unique_code, sub_position_id, created_at
-          SQL
+          db.transaction do
+            # The same lock as subscriptions: both count against what one owner may ask the watcher to follow.
+            db.exec_params("SELECT pg_advisory_xact_lock(hashtext('lead_watch:subscriptions'))", [])
+            existing = db.exec_params("SELECT 1 FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", params).ntuples.positive?
+            unless existing
+              mine = Integer(db.exec_params(<<~SQL, [owner]).first["count"], 10)
+                SELECT count(*) FROM #{S}.position_watches w
+                JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+                WHERE w.owner_ref=$1 AND #{WATCHED_POSITION}
+              SQL
+              raise Limit, "position_watch_limit" if mine >= MAX_SUBSCRIPTIONS_PER_OWNER
+            end
+            db.exec_params(<<~SQL, params + [@clock.call.iso8601(6)]).first
+              INSERT INTO #{S}.position_watches (owner_ref, unique_code, sub_position_id)
+              SELECT s.owner_ref, p.unique_code, p.sub_position_id
+              FROM #{S}.lead_position_states p
+              JOIN #{S}.lead_watch_subscriptions s USING (unique_code)
+              WHERE s.owner_ref=$1 AND p.unique_code=$2 AND p.sub_position_id=$3
+                AND p.status='open' AND NOT p.hidden
+                AND p.last_seen_at BETWEEN $4::timestamptz - interval '10 minutes' AND $4::timestamptz
+              FOR SHARE OF p, s
+              ON CONFLICT (owner_ref, unique_code, sub_position_id)
+                DO UPDATE SET unique_code=EXCLUDED.unique_code
+              RETURNING unique_code, sub_position_id, created_at
+            SQL
+          end
         end
       end
 
@@ -208,7 +228,7 @@ module ZeroXDA
               UNION ALL
               SELECT w.unique_code, w.created_at FROM #{S}.position_watches w
               JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
-              WHERE p.status <> 'closed'
+              WHERE #{WATCHED_POSITION}
             ) subscriptions GROUP BY unique_code ORDER BY min(created_at), unique_code
           SQL
         end
