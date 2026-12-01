@@ -43,6 +43,8 @@ module ZeroXDA
       WATCH_POSITIONS_PATH = "/v1/watch/leaders/positions"
       SCREEN_PATH = "/v1/screen/leaders"
       BANK_PATH = "/v1/paper/bank"
+      POSITION_WATCHES_PATH = "/v1/watch/position-subscriptions"
+      POSITION_WATCH_PATH = %r{\A/v1/watch/position-subscriptions/([0-9A-Za-z]{16}|[0-9]{18})/([0-9]{1,24})\z}
       WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
@@ -81,19 +83,28 @@ module ZeroXDA
         route = [env["REQUEST_METHOD"], env["PATH_INFO"]]
         run_id = route.first == "GET" && RUN_PATH.match(route.last)&.captures&.first
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
+        position_watch = %w[PUT DELETE].include?(route.first) && POSITION_WATCH_PATH.match(route.last)
         subscription = %w[PUT DELETE].include?(route.first) && WATCH_SUBSCRIPTION_PATH.match(route.last)&.captures&.first
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         scorecard_code = route.first == "GET" && WATCH_TRADER_SCORECARD_PATH.match(route.last)&.captures&.first
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
-        known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
+        known = [["GET", POSITION_WATCHES_PATH], ["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || run_id || job_id || subscription || summary_code || scorecard_code || decision_id
+        return reply(404, error: "not_found") unless known || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || decision_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
+        if route.last == POSITION_WATCHES_PATH
+          return reply(200, status: "ok", data: { "subscriptions" => watch_notifications_store.position_watches(env["HTTP_X_TRADING_WATCH_OWNER"]) })
+        end
+        if position_watch
+          data = watch_notifications_store.position_watch(env["HTTP_X_TRADING_WATCH_OWNER"], *position_watch.captures,
+                                                          remove: route.first == "DELETE")
+          return data ? reply(200, status: "ok", data: data) : reply(409, error: "position_unavailable")
+        end
         if job_id
           job = @copy_jobs.get(env["HTTP_X_TRADING_REPLAY_OWNER"], job_id)
           return job ? reply(200, status: "ok", data: job) : reply(404, error: "copy_job_not_found")

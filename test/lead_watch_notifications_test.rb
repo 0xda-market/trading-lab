@@ -89,6 +89,22 @@ class LeadWatchNotificationsTest < Minitest::Test
     @watch.observe(code, positions, at, complete: true, misses: @misses[code])
   end
 
+  def test_position_watches_are_owner_scoped_and_survive_unfollowing_the_trader
+    with_database do
+      @notes.subscribe(ALICE, CODE, "Trader")
+      observe([position(1)], T0)
+      assert_empty @notes.position_watches(ALICE)
+      assert_nil @notes.position_watch(BOB, CODE, "1", remove: false)
+      2.times { assert @notes.position_watch(ALICE, CODE, "1", remove: false) }
+      assert_equal ["1"], @notes.position_watches(ALICE).map { |row| row["sub_position_id"] }
+      assert_empty @notes.position_watches(BOB)
+      @notes.unsubscribe(ALICE, CODE)
+      assert_includes @notes.subscribed_traders, CODE
+      assert @notes.position_watch(ALICE, CODE, "1", remove: true)["removed"]
+      assert_empty @notes.subscribed_traders
+    end
+  end
+
   def test_a_fresh_opening_reaches_its_subscribers_once_and_only_them
     with_database do
       assert_equal 0, @notes.subscribe(ALICE, CODE, "Fixed-Explorer-Auto")["hidden_positions"]

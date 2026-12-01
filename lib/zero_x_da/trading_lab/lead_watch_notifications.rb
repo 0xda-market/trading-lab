@@ -164,12 +164,53 @@ module ZeroXDA
         end
       end
 
+      def position_watches(owner)
+        @store.with do |db|
+          db.exec_params(<<~SQL, [owner!(owner)]).to_a
+            SELECT w.unique_code, w.sub_position_id, w.created_at, p.status, p.instrument, p.side, p.last_seen_at
+            FROM #{S}.position_watches w JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+            WHERE w.owner_ref=$1 ORDER BY w.created_at, w.unique_code, w.sub_position_id
+          SQL
+        end
+      end
+
+      def position_watch(owner, code, position, remove:)
+        owner = owner!(owner)
+        @store.with do |db|
+          params = [owner, code, position]
+          if remove
+            removed = db.exec_params("DELETE FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", params)
+            next { "removed" => removed.cmd_tuples.positive? }
+          end
+          db.exec_params(<<~SQL, params + [@clock.call.iso8601(6)]).first
+            INSERT INTO #{S}.position_watches (owner_ref, unique_code, sub_position_id)
+            SELECT s.owner_ref, p.unique_code, p.sub_position_id
+            FROM #{S}.lead_position_states p
+            JOIN #{S}.lead_watch_subscriptions s USING (unique_code)
+            WHERE s.owner_ref=$1 AND p.unique_code=$2 AND p.sub_position_id=$3
+              AND p.status='open' AND NOT p.hidden
+              AND p.last_seen_at BETWEEN $4::timestamptz - interval '10 minutes' AND $4::timestamptz
+            FOR SHARE OF p, s
+            ON CONFLICT (owner_ref, unique_code, sub_position_id)
+              DO UPDATE SET unique_code=EXCLUDED.unique_code
+            RETURNING unique_code, sub_position_id, created_at
+          SQL
+        end
+      end
+
       # Every trader someone subscribed to, oldest subscription first: the watcher adds these
       # to its configured list, so the earliest wishes win when capacity runs out.
       def subscribed_traders
         @store.with do |db|
-          db.exec_params("SELECT unique_code FROM #{S}.lead_watch_subscriptions GROUP BY unique_code ORDER BY min(created_at), unique_code", [])
-            .map { |row| row["unique_code"] }
+          db.exec(<<~SQL).map { |row| row["unique_code"] }
+            SELECT unique_code FROM (
+              SELECT unique_code, created_at FROM #{S}.lead_watch_subscriptions
+              UNION ALL
+              SELECT w.unique_code, w.created_at FROM #{S}.position_watches w
+              JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+              WHERE p.status <> 'closed'
+            ) subscriptions GROUP BY unique_code ORDER BY min(created_at), unique_code
+          SQL
         end
       end
 
