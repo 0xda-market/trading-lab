@@ -92,7 +92,7 @@ module ZeroXDA
       end
 
       # Queues one notification of `kind` about `unique_code` for each owner in `to` (an Array of
-      # owner references) or, with `to: :subscribers`, for everyone who follows the trader now.
+      # owner references) or, with `to: :subscribers`, for current trader subscribers and, on close, watchers of that position.
       # The same `dedupe_key` is queued at most once per owner. Runs in the caller's transaction.
       def self.queue(db, kind:, unique_code:, dedupe_key:, at:, to:, payload: {}, event_id: nil)
         raise ArgumentError, "kind must be one of #{KINDS.join(', ')}" unless KINDS.include?(kind)
@@ -100,8 +100,16 @@ module ZeroXDA
         values = [kind, unique_code, event_id, dedupe_key, JSON.generate(payload), at.utc.iso8601(6)]
         insert = "INSERT INTO #{S}.lead_watch_notifications (kind, unique_code, event_id, dedupe_key, payload, created_at, owner_ref) "
         if to == :subscribers
-          db.exec_params("#{insert}SELECT $1, $2, $3, $4, $5::jsonb, $6, owner_ref FROM #{S}.lead_watch_subscriptions " \
-                         "WHERE unique_code = $2 ON CONFLICT DO NOTHING", values).cmd_tuples
+          recipients = "SELECT owner_ref FROM #{S}.lead_watch_subscriptions WHERE unique_code = $2"
+          if kind == "closed"
+            recipients = [recipients, <<~SQL].join(" ")
+              UNION SELECT w.owner_ref FROM #{S}.position_watches w
+              JOIN #{S}.lead_position_events e USING (unique_code, sub_position_id)
+              WHERE e.id = $3 AND e.unique_code = $2
+            SQL
+          end
+          db.exec_params("#{insert}SELECT $1, $2, $3, $4, $5::jsonb, $6, owner_ref FROM (#{recipients}) recipients ON CONFLICT DO NOTHING",
+                         values).cmd_tuples
         else
           owners = Array(to).map(&:to_s)
           raise ArgumentError, "owner reference is invalid" unless owners.all? { |owner| OWNER.match?(owner) }
@@ -260,7 +268,9 @@ module ZeroXDA
             "LEFT JOIN #{S}.lead_event_quotes q ON q.event_id = e.id " \
             "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \
             "LEFT JOIN #{S}.lead_watch_deliveries d ON d.notification_id = n.id " \
-            "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL) " \
+            "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL " \
+            "OR (n.kind = 'closed' AND EXISTS (SELECT 1 FROM #{S}.position_watches w WHERE w.owner_ref = n.owner_ref " \
+            "AND w.unique_code = n.unique_code AND w.sub_position_id = e.sub_position_id))) " \
             "AND n.kind = ANY($3::text[]) AND (n.kind <> 'opened' OR q.event_id IS NOT NULL OR n.created_at < $4) " \
             "ORDER BY n.id LIMIT $2",
             [(now - DELIVERY_WINDOW_SECONDS).iso8601(6), limit, "{#{kinds.join(',')}}", quote_deadline.iso8601(6)]

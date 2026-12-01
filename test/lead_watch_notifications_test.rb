@@ -105,6 +105,28 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_prism_delivers_a_confirmed_close_once_to_watchers_of_that_position
+    with_database do
+      now = @now = Time.now.utc
+      other_watcher = "c" * 64
+      [ALICE, BOB, other_watcher].each { |owner| @notes.subscribe(owner, CODE, "Trader") }
+      observe([position(1, opened_at: now - 30), position(2, opened_at: now - 30)], now)
+      [[ALICE, "1"], [BOB, "1"], [other_watcher, "2"]].each do |owner, id|
+        assert @notes.position_watch(owner, CODE, id, remove: false)
+      end
+      [ALICE, other_watcher].each { |owner| @notes.unsubscribe(owner, CODE) }
+      2.times { |index| observe([position(2, opened_at: now - 30)], now + index + 1) }
+      feed = -> { Lab::PrismWatch.new(@store).pending(limit: 10, schema: 2) }
+      assert_empty feed.call
+      assert @watch.confirm_close(CODE, { "sub_position_id" => "1", "closed_at" => now.iso8601, "close_price" => "101" }, now + 3)
+      rows = feed.call
+      assert_equal [ALICE, BOB], rows.map { |row| row.fetch("owner_ref") }.sort
+      assert rows.all? { |row| row.dig("artifact", "artifact_kind") == Lab::PrismWatch::CLOSE_KIND }
+      assert @notes.position_watch(ALICE, CODE, "1", remove: true)["removed"]
+      assert_equal [BOB], feed.call.map { |row| row.fetch("owner_ref") }
+    end
+  end
+
   def test_an_owner_cannot_hold_more_position_watches_than_subscriptions_and_a_known_one_stays_idempotent
     with_database do
       @notes.subscribe(ALICE, CODE, "Trader")
