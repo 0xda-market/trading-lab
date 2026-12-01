@@ -108,6 +108,56 @@ class LeadScreenerTest < Minitest::Test
     assert_equal [false, "too_few_trades"], Screener.judge(*replayed(history(3, move: 2))).first(2)
   end
 
+  def later_part(history_positions)
+    Screener.judge(*replayed(history_positions)).then { |judged| [judged[0], judged[1], judged.last["holdout"]] }
+  end
+
+  def test_a_loss_among_noisy_copies_is_noise_and_only_a_clear_one_removes_a_trader
+    # 12 later copies that move +6 and -7 in turn: a mean below zero, but nowhere near clear for so much spread.
+    passed, reason, held = later_part(history(40, move: 2, later: [6, -7]))
+    assert_equal [true, nil], [passed, reason], "a loss of a few tenths of a percent over 12 noisy copies is noise: #{held.inspect}"
+    assert_operator BigDecimal(held["follower_return"]), :<, 0, "it is a loss, which a plain 'must be in plus' rule removed"
+    assert_operator BigDecimal(held["mean_t"]), :>, BigDecimal("-1.28")
+    # +3 and -9 in turn: -3 a copy, with the same spread, is clearly below zero.
+    passed, reason, held = later_part(history(40, move: 2, later: [3, -9]))
+    assert_equal [false, "holdout_loses"], [passed, reason], held.inspect
+    assert_operator BigDecimal(held["mean_t"]), :<, BigDecimal("-1.28")
+  end
+
+  def test_the_later_part_keeps_the_limits_of_risk_even_when_it_is_in_plus
+    # Three copies lose 90% of their stake in a row, then nine earn: in plus, but 27% down at the worst.
+    passed, reason, held = later_part(history(40, move: 2, later: [-90, -90, -90, 40, 40, 40, 40, 40, 40, 40, 40, 40]))
+    assert_equal [false, "holdout_drawdown_too_deep"], [passed, reason], held.inspect
+    assert_operator BigDecimal(held["follower_return"]), :>, 0
+    assert_operator BigDecimal(held["max_drawdown"]), :>, Lab::LeadHoldout::MAX_DRAWDOWN
+  end
+
+  def test_a_later_part_the_fixed_stake_cannot_follow_is_no_confirmation
+    hour = 3_600_000
+    start = T0.to_i * 1000
+    sequential = (0...70).map { |index| window_position(index, start + index * 6 * hour, start + index * 6 * hour + hour, 2) }
+    # Two batches of 15 positions open together and are held: only about nine fit the cash of 1000 each time.
+    batches = [500, 600].flat_map.with_index do |opens, batch|
+      (0...15).map { |index| window_position(70 + batch * 15 + index, start + opens * hour + index * 60_000, start + (opens + 20) * hour, 2) }
+    end
+    passed, reason, held = later_part(sequential + batches)
+    assert_equal [false, "holdout_not_replicable"], [passed, reason], held.inspect
+    assert_operator BigDecimal(held["rejected_share"]), :>, Lab::LeadHoldout::MAX_REJECTED_SHARE
+    assert_operator held["copied"], :>=, Lab::LeadHoldout::MIN_COPIED
+  end
+
+  def test_the_mean_over_its_standard_error
+    t = ->(*pnls) { Lab::LeadHoldout.mean_t("trades" => pnls.map { |pnl| { "pnl" => pnl.to_s } }) }
+    assert_in_delta 3.4641, t.call(1, 2, 3).to_f, 0.0001, "mean 2, standard deviation 1, standard error 1/sqrt(3)"
+    assert_in_delta(-3.4641, t.call(-1, -2, -3).to_f, 0.0001)
+    assert_nil t.call(5, 5, 5, 5), "no spread, nothing to measure"
+    assert_nil t.call(5), "one copy has no spread either"
+  end
+
+  def test_the_later_part_keeps_the_earlier_parts_limits
+    assert_equal [Screener::MAX_REJECTED_SHARE, Screener::MAX_DRAWDOWN], [Lab::LeadHoldout::MAX_REJECTED_SHARE, Lab::LeadHoldout::MAX_DRAWDOWN]
+  end
+
   def test_a_window_needs_34_positions_for_a_trader_to_pass
     assert_equal [false, "holdout_too_few", 24, 9], Screener.judge(*replayed(history(33, move: 2))).then { |judged| judged.first(2) + judged.last["split"].values_at("selection", "holdout") },
                  "three tenths of 33, rounded down, is 9 later positions"
@@ -311,12 +361,21 @@ class LeadScreenerTest < Minitest::Test
     (0...count).map do |index|
       opened = T0.to_i * 1000 + index * step
       closed = opened + (step / 2)
-      change = index < count - count * 3 / 10 ? move : later
+      first_later = count - count * 3 / 10
+      change = index < first_later ? move : (later.is_a?(Array) ? later[(index - first_later) % later.size] : later)
       { "sub_position_id" => (index + 1).to_s, "instrument" => "BTC-USDT-SWAP", "side" => "long", "leverage" => "10",
         "open_price" => "100", "close_price" => (100 + change).to_s, "opened_at_ms" => opened, "closed_at_ms" => closed,
         "opened_at" => Time.at(Rational(opened, 1000)).utc.iso8601(3), "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3),
         "leader_pnl_ratio" => (change / 10.0).to_s }
     end
+  end
+
+  # One position of a window at explicit times; `change` is how far its price moves from 100.
+  def window_position(index, opened, closed, change)
+    { "sub_position_id" => (index + 1).to_s, "instrument" => "BTC-USDT-SWAP", "side" => "long", "leverage" => "10",
+      "open_price" => "100", "close_price" => (100 + change).to_s, "opened_at_ms" => opened, "closed_at_ms" => closed,
+      "opened_at" => Time.at(Rational(opened, 1000)).utc.iso8601(3), "closed_at" => Time.at(Rational(closed, 1000)).utc.iso8601(3),
+      "leader_pnl_ratio" => (change / 10.0).to_s }
   end
 
   def codes(count) = (1..count).map { |index| format("%016X", index) }
@@ -337,7 +396,8 @@ class LeadScreenerTest < Minitest::Test
     assert_equal ["follower_loses", "too_few_trades"], [by_code[c]["reason"], by_code[d]["reason"]]
     assert_equal "1.5", by_code[a].dig("metrics", "leaderboard", "pnl_ratio_90d")
     assert_equal({ "follower_delay_seconds" => 75, "max_positions" => 100 }, screening.dig("options", "replay"))
-    assert_equal({ "share" => "0.3", "min_copied" => 10 }, screening.dig("options", "holdout"), "a kept screening says by which rule it chose")
+    assert_equal({ "share" => "0.3", "min_copied" => 10, "max_rejected_share" => "0.3", "max_drawdown" => "0.2", "loss_standard_errors" => "1.28" },
+                 screening.dig("options", "holdout"), "a kept screening says by which rule it chose")
   end
 
   def test_the_pool_follows_the_leaderboard_across_pages_and_stops_at_the_number_asked

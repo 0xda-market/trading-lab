@@ -48,8 +48,8 @@ module ZeroXDA
       HOLDOUT = LeadHoldout::RULE
       LEADER_PAGE = 20
       MAX_CANDIDATES = 100
-      REASONS = %w[too_few_trades not_replicable too_short follower_loses drawdown_too_deep holdout_too_few holdout_loses
-                   too_active_to_quote unavailable].freeze
+      REASONS = (%w[too_few_trades not_replicable too_short follower_loses drawdown_too_deep] + LeadHoldout::REASONS +
+                 %w[too_active_to_quote unavailable]).freeze
 
       # The longest an exit fill can start after the leader's close plus the delay (see CopyQuotes).
       FILL_WAIT_MS = CopyQuotes::FILL_MS * CopyQuotes::TOLERANCE_BARS
@@ -85,15 +85,17 @@ module ZeroXDA
       end
 
       # Whether a trader passes: the earlier part by the rule of `assess`, and then the later part,
-      # which may only veto. The score is the earlier part's, so the later part never lifts a rank.
+      # which may only veto (LeadHoldout.veto: the same limits of risk, and a loss only when clearly more
+      # than noise). The score is the earlier part's, so the later part never lifts a rank.
       # `whole` is the replay of the undivided window and keeps the figures a screening always had.
       # Pure. Returns [passed, reason, score, metrics].
       def self.judge(whole, earlier, later, counts)
         _, reason, score, selection = assess(earlier)
         holdout = assess(later).last
-        reason ||= if holdout.fetch("copied") < HOLDOUT_MIN_COPIED then "holdout_too_few"
-                   elsif !BigDecimal(holdout.fetch("follower_return")).positive? then "holdout_loses"
-                   end
+        t = LeadHoldout.mean_t(later)
+        holdout = holdout.merge("mean_t" => t&.round(2)&.to_s("F"))
+        mean = BigDecimal(holdout.fetch("follower_return"))
+        reason ||= LeadHoldout.veto(holdout, t, mean)
         [reason.nil?, reason, score, assess(whole).last.merge("selection" => selection, "holdout" => holdout, "split" => counts)]
       end
 

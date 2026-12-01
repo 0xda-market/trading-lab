@@ -14,9 +14,44 @@ module ZeroXDA
       TENTHS = 3
       # Fewer copies than this in the later part confirm nothing, so the trader is not passed.
       MIN_COPIED = 10
-      RULE = { "share" => "0.#{TENTHS}", "min_copied" => MIN_COPIED }.freeze
+      # The later part keeps the limits of risk the earlier part has (LeadScreener::MAX_REJECTED_SHARE and
+      # MAX_DRAWDOWN): a part that is in plus but could not be followed, or fell too deep, is no confirmation.
+      MAX_REJECTED_SHARE = BigDecimal("0.3")
+      MAX_DRAWDOWN = BigDecimal("0.2")
+      # A few copies cannot show a small loss from no edge at all, and traders differ several times in how
+      # much one copy moves the result (0.16% to 0.91% of the bank per copy in the first measurements), so
+      # the later part removes a trader for a loss only when the mean result of its copies is below zero by
+      # more than this many standard errors of that mean. With no edge at all a trader is then removed by
+      # chance about one time in ten; a plain "must be in plus" removed about one in two.
+      LOSS_STANDARD_ERRORS = BigDecimal("1.28")
+      RULE = { "share" => "0.#{TENTHS}", "min_copied" => MIN_COPIED, "max_rejected_share" => MAX_REJECTED_SHARE.to_s("F"),
+               "max_drawdown" => MAX_DRAWDOWN.to_s("F"), "loss_standard_errors" => LOSS_STANDARD_ERRORS.to_s("F") }.freeze
       # The reasons only the later part gives: a trader with one of them was selected by the earlier part.
-      REASONS = %w[holdout_too_few holdout_loses].freeze
+      REASONS = %w[holdout_too_few holdout_not_replicable holdout_drawdown_too_deep holdout_loses].freeze
+
+      # The mean result of one copy over its standard error: how many standard errors above zero (or
+      # below, when negative) the later part's copies are. nil when every copy returned the same, where
+      # there is no spread to measure. `result` is a CopyReplay result with its `trades`. Pure.
+      def self.mean_t(result)
+        pnls = result.fetch("trades").map { |trade| BigDecimal(trade.fetch("pnl")) }
+        return nil if pnls.size < 2
+        mean = pnls.sum / pnls.size
+        variance = pnls.sum { |pnl| (pnl - mean)**2 } / (pnls.size - 1)
+        return nil if variance.zero?
+        mean / (variance.sqrt(20) / BigDecimal(pnls.size).sqrt(20))
+      end
+
+      # Why the later part removes a trader, or nil when it does not. It may only remove, never lift. `metrics`
+      # are the later part's figures as the screener assesses them and `t` is `mean_t` of its result.
+      # Too few copies say nothing; copies the stake could not follow or a fall past the limit are no
+      # confirmation even in plus; and a loss counts only when it is clearly more than noise (above).
+      def self.veto(metrics, t, mean)
+        if metrics.fetch("copied") < MIN_COPIED then "holdout_too_few"
+        elsif BigDecimal(metrics.fetch("rejected_share")) > MAX_REJECTED_SHARE then "holdout_not_replicable"
+        elsif BigDecimal(metrics.fetch("max_drawdown")) > MAX_DRAWDOWN then "holdout_drawdown_too_deep"
+        elsif t ? t < -LOSS_STANDARD_ERRORS : mean.negative? then "holdout_loses"
+        end
+      end
 
       # Over one screening's results: of the traders the earlier part selected and of those it
       # turned down, how many had enough later copies to measure, on how many of them the follower
