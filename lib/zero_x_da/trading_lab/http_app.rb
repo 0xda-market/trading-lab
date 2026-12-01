@@ -16,6 +16,7 @@ require_relative "telegram_signal_store"
 require_relative "lead_watch_store"
 require_relative "lead_watch_notifications"
 require_relative "prism_watch"
+require_relative "okx_market_context"
 require_relative "okx_quotes"
 require_relative "lead_screen_store"
 require_relative "paper_bank"
@@ -35,6 +36,7 @@ module ZeroXDA
       RUNS_PATH = "/v1/research/runs"
       MARKET_SESSIONS_PATH = "/v1/market/sessions"
       MARKET_QUOTE_PATH = "/v1/market/quote"
+      MARKET_CONTEXT_PATH = "/v1/market/context"
       SIGNAL_RATINGS_PATH = "/v1/signals/telegram/ratings"
       SIGNAL_MESSAGES_PATH = "/v1/signals/telegram/messages"
       WATCH_EVENTS_PATH = "/v1/watch/leaders/events"
@@ -59,7 +61,8 @@ module ZeroXDA
       def initialize(token: ENV.fetch("TRADING_LAB_SERVICE_TOKEN"), leaders: nil, leaders_cache: LeaderboardCache.new,
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
-                     environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new, market_quotes: OkxQuotes.new)
+                     environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new, market_quotes: OkxQuotes.new,
+                     market_context: OkxMarketContext.new)
         raise ArgumentError, "TRADING_LAB_SERVICE_TOKEN is required" if token.to_s.empty?
         @token = token.to_s
         # /health names the deployment target only when one was declared, so an operator can
@@ -71,6 +74,7 @@ module ZeroXDA
         @positions_cache = positions_cache
         @quotes = quotes
         @market_quotes = market_quotes
+        @market_context = market_context
         @copies_cache = copies_cache
         @store = store
         @copy_jobs = copy_jobs
@@ -86,7 +90,7 @@ module ZeroXDA
         scorecard_code = route.first == "GET" && WATCH_TRADER_SCORECARD_PATH.match(route.last)&.captures&.first
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
-                 ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
+                 ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
@@ -102,6 +106,7 @@ module ZeroXDA
         return stored_runs(env["QUERY_STRING"].to_s) if route.last == RUNS_PATH
         return market_sessions(env["QUERY_STRING"].to_s) if route.last == MARKET_SESSIONS_PATH
         return market_quote(env["QUERY_STRING"].to_s) if route.last == MARKET_QUOTE_PATH
+        return market_context(env["QUERY_STRING"].to_s) if route.last == MARKET_CONTEXT_PATH
         return screening(env["QUERY_STRING"].to_s) if route.last == SCREEN_PATH
         return paper_bank(env["QUERY_STRING"].to_s) if route.last == BANK_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
@@ -343,6 +348,15 @@ module ZeroXDA
         pairs = URI.decode_www_form(raw_query)
         raise ArgumentError, "only instrument is accepted" unless pairs.size == 1 && pairs.first.first == "instrument"
         reply(200, status: "ok", data: @market_quotes.quote(OkxQuotes.instrument(pairs.first.last)))
+      end
+
+      # What the OKX market looks like around one contract: the 24 hour move, funding, open interest
+      # and the long/short account ratio, from public OKX data. Facts only, no signal.
+      def market_context(raw_query)
+        return reply(414, error: "query_too_long") if raw_query.bytesize > MAX_QUERY_BYTES
+        pairs = URI.decode_www_form(raw_query)
+        raise ArgumentError, "only instrument is accepted" unless pairs.size == 1 && pairs.first.first == "instrument"
+        reply(200, status: "ok", data: @market_context.context(pairs.first.last))
       end
 
       # One owner's subscriptions. The owner is an opaque reference (X-Trading-Watch-Owner, 64 hex)
