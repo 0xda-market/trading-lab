@@ -169,6 +169,23 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_the_activity_route_is_private_validated_and_cached_per_trader_and_view
+    with_database do
+      calls = []
+      okx = Object.new
+      okx.define_singleton_method(:trader_activity) { |code, windows:| calls << [code, windows]; { "unique_code" => code, "windows" => windows ? {} : nil } }
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: okx)
+      path = "/v1/watch/traders/#{CODE}/activity"
+      assert_equal 401, call(app, "GET", path, token: "wrong").first
+      assert_equal 422, call(app, "GET", path, query: "windows=2").first
+      assert_equal 422, call(app, "GET", path, query: "x=1").first
+      2.times { assert_equal [200, CODE], call(app, "GET", path).then { |status, body| [status, body.dig("data", "unique_code")] } }
+      assert_equal [[CODE, true]], calls
+      assert_nil call(app, "GET", path, query: "windows=0").last.dig("data", "windows")
+      assert_equal [[CODE, true], [CODE, false]], calls
+    end
+  end
+
   def test_a_fresh_opening_reaches_its_subscribers_once_and_only_them
     with_database do
       assert_equal 0, @notes.subscribe(ALICE, CODE, "Fixed-Explorer-Auto")["hidden_positions"]

@@ -322,6 +322,11 @@ module ZeroXDA
         observable { @okx.trader_summary(unique_code) }
       end
 
+      def activity(unique_code, windows: true)
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(unique_code.to_s)
+        observable { @okx.trader_activity(unique_code, windows: windows) }
+      end
+
       private
 
       # OKX answers 59269 for a trader it does not serve: watching or summarising would be in vain.
