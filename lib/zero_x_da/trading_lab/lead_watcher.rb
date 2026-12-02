@@ -32,8 +32,11 @@ module ZeroXDA
       # How many of the latest screening's best traders are watched, so their forward record builds up.
       MAX_SCREENED = 10
 
-      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil, screened: -> { [] }, outstanding: -> { [] },
+      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil, screened: -> { [] }, outstanding: -> { [] }, focused: -> { [] },
+                     monotonic: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
                      clock: -> { Time.now.utc }, sleeper: ->(seconds) { sleep(seconds) }, stop: -> { false }, log: ->(line) { warn(line) })
+        @focused = focused
+        @monotonic = monotonic
         @leaders = leaders.map(&:to_s)
         unless (1..MAX_LEADERS).cover?(@leaders.size) && @leaders.uniq.size == @leaders.size && @leaders.all? { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
           raise ArgumentError, "specify between 1 and #{MAX_LEADERS} distinct lead trader codes"
@@ -55,18 +58,35 @@ module ZeroXDA
 
       # Polls until stopped; `once` ends after the first cycle.
       def run(once: false)
+        next_full = @monotonic.call
         until @stop.call
-          cycle
+          if @monotonic.call >= next_full
+            cycle
+            next_full = @monotonic.call + @interval
+          elsif next_full - @monotonic.call >= MIN_INTERVAL_SECONDS
+            codes = focused_codes
+            poll(codes, followed_codes) unless codes.empty?
+          end
           break if once || @stop.call
-          @sleeper.call(@interval)
+          delay = [MIN_INTERVAL_SECONDS, next_full - @monotonic.call].min
+          @sleeper.call(delay) if delay.positive?
         end
       end
 
-      # One pass over every watched trader. A trader that fails does not stop the others, and
-      # a failed read records nothing, so an outage is never taken for a close.
+      def focused_codes
+        @focused.call
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: position subscriptions unavailable: #{error.message}")
+        []
+      end
+
       def cycle
         followed = followed_codes
-        targets.each do |code|
+        poll(targets(followed), followed)
+      end
+
+      def poll(codes, followed)
+        codes.each do |code|
           break if @stop.call
           guarded(code) do
             read = @okx.current_positions(code)
@@ -87,8 +107,8 @@ module ZeroXDA
       end
 
       # Keep independent sources available when any one source fails.
-      def targets
-        wished = followed_codes.select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
+      def targets(followed = followed_codes)
+        wished = followed.select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
         (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) + screened + outstanding).uniq
       end
 

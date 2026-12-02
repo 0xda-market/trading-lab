@@ -37,6 +37,7 @@ module ZeroXDA
                         "SELECT w.unique_code FROM #{S}.position_watches w " \
                         "JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id) WHERE #{WATCHED_POSITION}".freeze
       MAX_SUBSCRIBED_TRADERS = 50
+      FOCUS_RETRY_SECONDS = 60
       MAX_BATCH = 100
       LABEL = /\A[[:print:]]{1,64}\z/
       OUTCOMES = %w[sent undeliverable].freeze
@@ -176,6 +177,83 @@ module ZeroXDA
         raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(unique_code.to_s)
         @store.with do |db|
           db.exec_params("DELETE FROM #{S}.lead_watch_subscriptions WHERE owner_ref = $1 AND unique_code = $2", [owner, unique_code]).cmd_tuples.positive?
+        end
+      end
+
+      def focused_traders
+        @store.with do |db|
+          db.exec(<<~SQL).map { |row| row.fetch("unique_code") }
+            SELECT DISTINCT w.unique_code FROM #{S}.position_watches w
+            JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+            WHERE #{WATCHED_POSITION} ORDER BY w.unique_code
+          SQL
+        end
+      end
+
+      # One least-recently sampled contract per turn, shared by every interested owner.
+      def refresh_focus_market(context)
+        # A contract that just failed waits its turn, so one unreadable contract never starves the others.
+        now = @clock.call
+        @focus_failed = (@focus_failed || {}).select { |_, at| now - at < FOCUS_RETRY_SECONDS }
+        instrument = @store.with do |db|
+          db.exec_params(<<~SQL, ["{#{@focus_failed.keys.join(',')}}"]).first&.fetch("instrument")
+            SELECT p.instrument FROM #{S}.position_watches w
+            JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+            LEFT JOIN #{S}.position_focus_markets m ON m.instrument=p.instrument
+            WHERE p.status='open' AND NOT p.hidden AND p.instrument ~ '^[A-Z0-9]{1,20}-[A-Z0-9]{2,10}(-SWAP)?$'
+              AND p.instrument <> ALL($1::text[])
+              AND (m.fetched_at IS NULL OR m.fetched_at < now() - interval '1 minute')
+            GROUP BY p.instrument, m.fetched_at ORDER BY m.fetched_at NULLS FIRST, p.instrument LIMIT 1
+          SQL
+        end
+        return unless instrument
+        market = begin
+          context.context(instrument)
+        rescue StandardError
+          @focus_failed[instrument] = now
+          raise
+        end
+        @store.with do |db|
+          db.exec_params(<<~SQL, [instrument, market.fetch("fetched_at"), JSON.generate(market)])
+            INSERT INTO #{S}.position_focus_markets (instrument, fetched_at, market) VALUES ($1,$2,$3)
+            ON CONFLICT (instrument) DO UPDATE SET fetched_at=EXCLUDED.fetched_at, market=EXCLUDED.market
+            WHERE #{S}.position_focus_markets.fetched_at < EXCLUDED.fetched_at
+          SQL
+        end
+      end
+
+      def focus_market(instrument)
+        @store.with do |db|
+          row = db.exec_params("SELECT market FROM #{S}.position_focus_markets WHERE instrument=$1 AND fetched_at >= now() - interval '2 minutes'", [instrument]).first
+          JSON.parse(row.fetch("market")) if row
+        end
+      end
+
+      def focus_opening(owner, id)
+        row = @store.with do |db|
+          db.exec_params(<<~SQL, [owner!(owner), id]).first
+            SELECT n.unique_code, e.sub_position_id, e.instrument FROM #{S}.lead_watch_notifications n
+            JOIN #{S}.lead_position_events e ON e.id=n.event_id
+            WHERE n.id=$2 AND n.owner_ref=$1 AND n.kind='opened'
+          SQL
+        end
+        return unless row && position_watch(owner, row["unique_code"], row["sub_position_id"], remove: false)
+        row
+      end
+
+      def recent_channel_signal(instrument)
+        @store.with do |db|
+          db.exec_params(<<~SQL, [instrument]).first
+            SELECT m.channel, m.published_at, s.side FROM #{S}.telegram_messages m
+            JOIN LATERAL (
+              SELECT id FROM #{S}.telegram_message_revisions
+              WHERE message_ref=m.id ORDER BY revision DESC LIMIT 1
+            ) r ON true
+            JOIN #{S}.telegram_signals s ON s.revision_id=r.id
+            WHERE s.instrument=$1 AND NOT m.backfilled
+              AND m.published_at BETWEEN now() - interval '1 hour' AND now()
+            ORDER BY m.published_at DESC, m.id DESC LIMIT 1
+          SQL
         end
       end
 
