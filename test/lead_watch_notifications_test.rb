@@ -125,6 +125,29 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_focus_answers_with_a_plan_from_the_owners_own_budget_and_counts_it_as_exposure
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], @now - 30)
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 6),
+               position(8, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 5)], @now)
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      ids = @notes.pending.map { |item| item.fetch("id") }
+      focus = ->(id, owner = ALICE) { call(app, "PUT", "/v1/watch/openings/#{id}/focus", owner: owner).last.fetch("data") }
+      assert_equal "no_budget", focus.call(ids[0]).dig("plan", "verdict")
+      assert_equal [200, { "budget" => nil }], call(app, "GET", "/v1/watch/budget").then { |status, body| [status, body.fetch("data")] }
+      assert_equal 422, call(app, "PUT", "/v1/watch/budget", body: { budget: "5" }.to_json).first
+      assert_equal 422, call(app, "PUT", "/v1/watch/budget", body: { budget: "100", extra: 1 }.to_json).first
+      assert_equal "1000.00", call(app, "PUT", "/v1/watch/budget", body: { budget: "1000.00" }.to_json).last.dig("data", "budget")
+      first = focus.call(ids[0]).fetch("plan")
+      assert_equal %w[go 75.47], first.values_at("verdict", "margin")
+      assert_equal first, focus.call(ids[0]).fetch("plan"), "asking again must not count the same stake twice"
+      second = focus.call(ids[1]).fetch("plan")
+      assert_equal %w[go 75.47], second.values_at("verdict", "margin")
+    end
+  end
+
   def test_an_unreadable_contract_does_not_starve_the_other_focused_contracts
     with_database do
       @now = Time.now.utc

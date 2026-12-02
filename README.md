@@ -230,6 +230,12 @@ Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEA
 
 **Single writer.** Events are numbered by a sequence, which is not commit order. With several producers a consumer reading `id > after` could step past a row that has not committed yet, so run exactly one watcher. Parallel producers need serialized publication or an outbox with an acknowledged cursor first. The database-backed Trading Lab API and watcher coordinate public lead-trader requests using a PostgreSQL advisory lock. Standalone clients outside these two processes have their own limiters.
 
+### Follow plan (paper, from your own budget)
+
+`PUT /v1/watch/budget` with `{"budget":"300"}` (10 to 1,000,000 USDT, up to two decimals) sets the sum a person is willing to put at risk; `GET` reads it. The focus answer for a delivered opening (`PUT /v1/watch/openings/{id}/focus`) then carries a `plan`: margin, notional, quantity, a stop (where the idea is wrong), and the worst-case loss there with a taker fee and an allowance for worse execution on both sides. The verdict is `go`, `reduced`, `late` (price already ran past the trader's entry), `blocked`, `no_budget` or `no_price`; nothing is guessed.
+
+Limits are shares of the budget and the same for every trader: leverage at most 5×, a stake risks at most 2% of the budget at its stop, 10% of it as margin, all open stakes 50%, and the same contract in the same direction 30%, because several traders long one coin are one bet. A plan that can be acted on is remembered (`position_watches.plan_margin`) and counts as exposure for the next one. Trading Lab still places no order: the person does it on the exchange.
+
 ### Subscriptions and notifications
 
 A person (through a consumer such as the Telegram bot) can subscribe to a lead trader and be told when that trader opens a position. Trading Lab decides **whether** an opening is worth telling and keeps what was told; the consumer decides how and to whom. Trading Lab still never calls Telegram.
