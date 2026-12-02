@@ -6,6 +6,7 @@ require "json"
 require "time"
 require_relative "research_store"
 require_relative "okx_lead_traders"
+require_relative "follow_plan"
 
 module ZeroXDA
   module TradingLab
@@ -232,13 +233,56 @@ module ZeroXDA
       def focus_opening(owner, id)
         row = @store.with do |db|
           db.exec_params(<<~SQL, [owner!(owner), id]).first
-            SELECT n.unique_code, e.sub_position_id, e.instrument FROM #{S}.lead_watch_notifications n
+            SELECT n.unique_code, e.sub_position_id, e.instrument, p.side, p.leverage, p.open_price, p.mark_price
+            FROM #{S}.lead_watch_notifications n
             JOIN #{S}.lead_position_events e ON e.id=n.event_id
+            JOIN #{S}.lead_position_states p ON p.unique_code=n.unique_code AND p.sub_position_id=e.sub_position_id
             WHERE n.id=$2 AND n.owner_ref=$1 AND n.kind='opened'
           SQL
         end
         return unless row && position_watch(owner, row["unique_code"], row["sub_position_id"], remove: false)
         row
+      end
+
+      def budget(owner)
+        @store.with do |db|
+          db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner!(owner)]).first&.fetch("budget")
+        end
+      end
+
+      # Whole units or cents, from one USDT up: a budget is a sum a person can lose, not a rounding.
+      def set_budget(owner, amount)
+        raise ArgumentError, "budget must be a number of USDT from 10 to 1000000" unless amount.is_a?(String) && /\A\d{1,7}(?:\.\d{1,2})?\z/.match?(amount) &&
+                                                                                          (10..1_000_000).cover?(BigDecimal(amount))
+        @store.with do |db|
+          db.exec_params(<<~SQL, [owner!(owner), amount, @clock.call.iso8601(6)]).first.fetch("budget")
+            INSERT INTO #{S}.follow_budgets (owner_ref, budget, updated_at) VALUES ($1,$2,$3)
+            ON CONFLICT (owner_ref) DO UPDATE SET budget=EXCLUDED.budget, updated_at=EXCLUDED.updated_at RETURNING budget
+          SQL
+        end
+      end
+
+      # The plan for a confirmed opening against the person's own budget and their other open stakes.
+      # A plan that can be acted on is remembered, so the next opening counts it as exposure.
+      def follow_plan(owner, opening, market)
+        owner = owner!(owner)
+        price = market&.dig("change_24h", "last") || opening["mark_price"]
+        @store.with do |db|
+          budget = db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner]).first&.fetch("budget")
+          exposure = db.exec_params(<<~SQL, [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]).map do |row|
+            SELECT p.instrument, p.side, w.plan_margin FROM #{S}.position_watches w
+            JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+            WHERE w.owner_ref=$1 AND w.plan_margin IS NOT NULL AND #{WATCHED_POSITION}
+              AND NOT (w.unique_code=$2 AND w.sub_position_id=$3)
+          SQL
+            { instrument: row["instrument"], side: row["side"], margin: row["plan_margin"] }
+          end
+          plan = FollowPlan.build(position: opening, instrument: opening.fetch("instrument"), price: price, budget: budget, exposure: exposure)
+          margin = %w[go reduced].include?(plan["verdict"]) ? plan["margin"] : nil
+          db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
+                         [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id"), margin])
+          plan
+        end
       end
 
       def recent_channel_signal(instrument)
