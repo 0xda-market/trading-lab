@@ -26,7 +26,8 @@ module ZeroXDA
       LAST_90_DAYS = "3"
       # OKX lastDays codes of the windows a person is shown: 7, 30 and 90 days.
       WINDOWS = { "7d" => "1", "30d" => "2", "90d" => "3" }.freeze
-      LAST_POSITION_ROWS = 10
+      # The newest rows of OKX's position history (its page maximum): the latest bet and the share won come from them.
+      HISTORY_ROWS = 100
       MAX_POSITION_PAGES = 3
       SUB_POSITION_ID = /\A\d{1,24}\z/
       INSTRUMENT = /\A[A-Z0-9]{1,20}-[A-Z0-9]{2,10}-SWAP\z/
@@ -200,8 +201,8 @@ module ZeroXDA
 
       # What a person is shown about a trader after following him: the return and the PnL (USDT)
       # over 7, 30 and 90 days, and his latest position (the one opened last) with its result. From
-      # the public pnl and history endpoints, no credentials. With `windows: false` only the latest
-      # position is read, one request. A part OKX cannot give is nil and named in `unavailable`.
+      # the public pnl and history endpoints, no credentials. The history also gives the share of his
+      # newest closed positions that ended in profit. With `windows: false` only the history is read, one request. A part OKX cannot give is nil and named in `unavailable`.
       def trader_activity(unique_code, windows: true)
         raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
         code = unique_code.to_s
@@ -218,9 +219,11 @@ module ZeroXDA
           unavailable[name] = "upstream_data_error"
           nil
         end
-        last = part.call("last_position") { last_position(code) }
+        rows = part.call("history") { history(code) }
+        last = rows && part.call("last_position") { last_position(rows) }
+        results = rows && part.call("recent_results") { recent_results(rows) }
         ranges = windows ? WINDOWS.to_h { |name, days| [name, part.call("window_#{name}") { window(code, days) }] } : nil
-        { "unique_code" => code, "last_position" => last, "windows" => ranges, "unavailable" => unavailable }
+        { "unique_code" => code, "last_position" => last, "recent_results" => results, "windows" => ranges, "unavailable" => unavailable }
       end
 
       private
@@ -232,19 +235,30 @@ module ZeroXDA
         latest && { "pnl" => decimal(latest, "pnl"), "pnl_ratio" => decimal(latest, "pnlRatio"), "as_of" => millis(latest, "beginTs") }
       end
 
+      def history(code)
+        @okx.data(POSITIONS_PATH, { "instType" => "SWAP", "uniqueCode" => code, "limit" => HISTORY_ROWS.to_s }, retry_transient: true)
+          .select { |row| row["uniqueCode"] == code }
+      end
+
       # The position opened last among the newest history rows. A row without a close time is still
       # open and its result is not final.
-      def last_position(code)
-        rows = @okx.data(POSITIONS_PATH, { "instType" => "SWAP", "uniqueCode" => code, "limit" => LAST_POSITION_ROWS.to_s }, retry_transient: true)
-        row = rows.select { |item| item["uniqueCode"] == code }.max_by { |item| Integer(field(item, "openTime", /\A\d{13}\z/), 10) }
+      def last_position(rows)
+        row = rows.max_by { |item| Integer(field(item, "openTime", /\A\d{13}\z/), 10) }
         return nil unless row
         side = row["posSide"]
         side = BigDecimal(decimal(row, "subPos")).negative? ? "short" : "long" if side == "net"
         raise Error, "OKX posSide is invalid" unless %w[long short].include?(side)
-        closed = row["closeTime"].to_s.empty?
-        { "instrument" => field(row, "instId", INSTRUMENT), "side" => side, "status" => closed ? "open" : "closed",
-          "opened_at" => millis(row, "openTime"), "closed_at" => closed ? nil : millis(row, "closeTime"),
+        open = row["closeTime"].to_s.empty?
+        { "instrument" => field(row, "instId", INSTRUMENT), "side" => side, "status" => open ? "open" : "closed",
+          "opened_at" => millis(row, "openTime"), "closed_at" => open ? nil : millis(row, "closeTime"),
           "pnl_usdt" => decimal(row, "pnl"), "pnl_ratio" => decimal(row, "pnlRatio") }
+      end
+
+      # How many of the trader's newest closed positions ended in profit (open ones are not counted).
+      def recent_results(rows)
+        closed = rows.reject { |row| row["closeTime"].to_s.empty? }
+        wins = closed.count { |row| BigDecimal(decimal(row, "pnl")).positive? }
+        { "closed" => closed.size, "wins" => wins, "win_rate" => closed.empty? ? nil : (BigDecimal(wins) / closed.size).round(4).to_s("F") }
       end
 
       def get(path, query)
