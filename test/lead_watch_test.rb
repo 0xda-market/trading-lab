@@ -46,6 +46,16 @@ class LeadWatchTest < Minitest::Test
       "opened_at_ms" => (T0.to_i * 1000) + id, "opened_at" => (T0 + (id / 1000.0)).iso8601(3) }.merge(overrides.transform_keys(&:to_s))
   end
 
+  def test_only_position_subscribers_get_intermediate_polls
+    time = 0
+    reads = []
+    watcher = Lab::LeadWatcher.new(leaders: [CODE, OTHER], store: nil, focused: -> { time < 40 ? [OTHER] : [] },
+                                   monotonic: -> { time }, sleeper: ->(seconds) { time += seconds }, stop: -> { time > 60 })
+    watcher.define_singleton_method(:poll) { |codes, _followed| reads << [time, codes] }
+    watcher.run
+    assert_equal [[0, [CODE, OTHER]], [15, [OTHER]], [30, [OTHER]], [60, [CODE, OTHER]]], reads
+  end
+
   # --- OKX client -----------------------------------------------------------------------
 
   def test_reads_open_positions_oldest_first_with_exact_decimals

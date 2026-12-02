@@ -105,6 +105,26 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_focus_route_resolves_the_owners_opening_after_prism_delivery
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], @now - 30)
+      observe([position(7, opened_at: @now - 5)], @now)
+      id = @notes.pending.first.fetch("id").to_i
+      @notes.acknowledge([{ "id" => id, "outcome" => "sent" }])
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      path = "/v1/watch/openings/#{id}/focus"
+      assert_equal 401, call(app, "PUT", path, token: "wrong").first
+      assert_equal 409, call(app, "PUT", path, owner: BOB).first
+      2.times do
+        status, body = call(app, "PUT", path)
+        assert_equal [200, "7", nil], [status, body.dig("data", "sub_position_id"), body.dig("data", "market")]
+      end
+      assert_equal 1, @notes.position_watches(ALICE).size
+    end
+  end
+
   def test_prism_delivers_a_confirmed_close_once_to_watchers_of_that_position
     with_database do
       now = @now = Time.now.utc
@@ -195,6 +215,17 @@ class LeadWatchNotificationsTest < Minitest::Test
       pending = @notes.pending
       assert_equal [[ALICE, "Fixed-Explorer-Auto", CODE, "2", "long", "BTC-USDT-SWAP"]],
                    pending.map { |item| item.values_at("owner_ref", "label", "unique_code", "sub_position_id", "side", "instrument") }
+      assert_empty @notes.focused_traders
+      assert_nil @notes.focus_opening(BOB, pending.first.fetch("id"))
+      2.times { assert_equal "2", @notes.focus_opening(ALICE, pending.first.fetch("id")).fetch("sub_position_id") }
+      assert_equal [CODE], @notes.focused_traders
+      context = Object.new
+      context.define_singleton_method(:context) { |name| { "instrument" => name, "fetched_at" => Time.now.utc.iso8601(6) } }
+      @notes.refresh_focus_market(context)
+      assert_equal "BTC-USDT-SWAP", @notes.focus_market("BTC-USDT-SWAP").fetch("instrument")
+      context.define_singleton_method(:context) { |_| raise "fresh market should be reused" }
+      @notes.refresh_focus_market(context)
+      assert_nil @notes.recent_channel_signal("BTC-USDT-SWAP")
       assert_equal "20.000", pending.first["detection_lag_seconds"]
       assert_equal ["opened", true, {}], pending.first.values_at("kind", "subscribed", "payload")
       assert_equal 1, @notes.acknowledge([{ "id" => Integer(pending.first["id"], 10), "outcome" => "sent" }])

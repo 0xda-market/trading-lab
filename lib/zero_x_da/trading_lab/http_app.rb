@@ -57,6 +57,7 @@ module ZeroXDA
       WATCH_TRADER_SCORECARD_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/scorecard\z}
       PRISM_NOTIFICATIONS_PATH = "/v1/watch/prism-notifications"
       WATCH_JOURNAL_PATH = "/v1/watch/journal"
+      FOCUS_PATH = %r{\A/v1/watch/openings/([1-9]\d{0,17})/focus\z}
       WATCH_DECISION_PATH = %r{\A/v1/watch/journal/([1-9]\d{0,17})\z}
       RUN_PATH = %r{\A/v1/research/runs/([1-9]\d{0,17})\z}
       MAX_QUERY_BYTES = 512
@@ -94,16 +95,25 @@ module ZeroXDA
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         scorecard_code = route.first == "GET" && WATCH_TRADER_SCORECARD_PATH.match(route.last)&.captures&.first
         activity_code = route.first == "GET" && WATCH_TRADER_ACTIVITY_PATH.match(route.last)&.captures&.first
+        focus = route.first == "PUT" && FOCUS_PATH.match(route.last)
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["GET", POSITION_WATCHES_PATH], ["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id
+        return reply(404, error: "not_found") unless known || focus || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
+        if focus
+          watches = watch_notifications_store
+          opening = watches.focus_opening(env["HTTP_X_TRADING_WATCH_OWNER"], focus[1])
+          return reply(409, error: "position_unavailable") unless opening
+          instrument = opening.fetch("instrument")
+          return reply(200, status: "ok", data: opening.merge("market" => watches.focus_market(instrument),
+                                                              "channel_signal" => watches.recent_channel_signal(instrument)))
+        end
         if route.last == POSITION_WATCHES_PATH
           return reply(200, status: "ok", data: { "subscriptions" => watch_notifications_store.position_watches(env["HTTP_X_TRADING_WATCH_OWNER"]) })
         end

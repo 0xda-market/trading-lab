@@ -136,11 +136,30 @@ def watch_leaders(argv)
   stopping = false
   %w[INT TERM].each { |signal| trap(signal) { stopping = true } }
   subscriptions = lab::LeadWatchNotifications.new(store)
+  unless options[:once]
+    require_relative "../lib/zero_x_da/trading_lab/okx_market_context"
+    market = lab::OkxMarketContext.new
+    # Slow market statistics must never delay polling positions or confirming a close.
+    analytics = Thread.new do
+      until stopping
+        begin
+          subscriptions.refresh_focus_market(market)
+        rescue lab::ResearchStore::Unavailable, lab::OkxPublic::Error, ArgumentError => error
+          warn("focus market unavailable: #{error.message}")
+        end
+        sleep(lab::LeadWatcher::MIN_INTERVAL_SECONDS) unless stopping
+      end
+    end
+  end
   lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
-                       quotes: lab::OkxQuotes.new, subscribed: -> { subscriptions.subscribed_traders },
+                       focused: -> { subscriptions.focused_traders }, quotes: lab::OkxQuotes.new, subscribed: -> { subscriptions.subscribed_traders },
                        outstanding: -> { lab::LeadScreenStore.new(store).outstanding_traders },
                        screened: -> { lab::LeadScreenStore.new(store).chosen(limit: lab::LeadWatcher::MAX_SCREENED) },
                        stop: -> { stopping }).run(once: options[:once] == true)
+ensure
+  stopping = true
+  analytics&.kill
+  analytics&.join
 end
 
 # Read-only: replays the recent closed positions of the leaderboard's traders as a follower would have
