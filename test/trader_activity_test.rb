@@ -78,6 +78,26 @@ class TraderActivityTest < Minitest::Test
     assert_equal "-5.0", result["windows"]["7d"]["pnl"]
   end
 
+  def test_the_share_of_newest_closed_positions_that_ended_in_profit_counts_closed_ones_only
+    rows = [history_row(T + 1_000, T + 2_000, "3"), history_row(T + 3_000, T + 4_000, "-1"), history_row(T + 5_000, T + 6_000, "0.5"),
+            history_row(T + 7_000, T + 8_000, "0"), history_row(T + 9_000, "", "99")]
+    results = client({ "history" => rows }).trader_activity(CODE, windows: false)["recent_results"]
+    assert_equal({ "closed" => 4, "wins" => 2, "win_rate" => "0.5" }, results)
+  end
+
+  def test_without_any_closed_position_there_is_no_win_rate
+    results = client({ "history" => [history_row(T + 9_000, "", "99")] }).trader_activity(CODE, windows: false)["recent_results"]
+    assert_equal({ "closed" => 0, "wins" => 0, "win_rate" => nil }, results)
+  end
+
+  def test_a_history_okx_cannot_give_leaves_both_the_latest_bet_and_the_share_unavailable
+    result = client({ "history" => 503 }).trader_activity(CODE)
+    assert_nil result["last_position"]
+    assert_nil result["recent_results"]
+    assert_equal ["history"], result["unavailable"].keys
+    refute_nil result["windows"]["7d"]
+  end
+
   def test_a_position_of_another_trader_is_not_taken_for_this_ones
     result = client({ "history" => [history_row(T + 9_000, T + 9_500, "1", code: "AAAAAAAAAAAAAAAA")] }).trader_activity(CODE)
     assert_nil result["last_position"]
