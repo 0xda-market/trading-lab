@@ -144,8 +144,9 @@ def watch_leaders(argv)
       until stopping
         begin
           subscriptions.refresh_focus_market(market)
-        rescue lab::ResearchStore::Unavailable, lab::OkxPublic::Error, ArgumentError => error
-          warn("focus market unavailable: #{error.message}")
+        rescue StandardError => error
+          # Logged, never fatal: a dead thread would leave every focused position without market data.
+          warn("focus market unavailable: #{error.class}: #{error.message}")
         end
         sleep(lab::LeadWatcher::MIN_INTERVAL_SECONDS) unless stopping
       end

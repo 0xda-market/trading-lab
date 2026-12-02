@@ -37,6 +37,7 @@ module ZeroXDA
                         "SELECT w.unique_code FROM #{S}.position_watches w " \
                         "JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id) WHERE #{WATCHED_POSITION}".freeze
       MAX_SUBSCRIBED_TRADERS = 50
+      FOCUS_RETRY_SECONDS = 60
       MAX_BATCH = 100
       LABEL = /\A[[:print:]]{1,64}\z/
       OUTCOMES = %w[sent undeliverable].freeze
@@ -191,18 +192,27 @@ module ZeroXDA
 
       # One least-recently sampled contract per turn, shared by every interested owner.
       def refresh_focus_market(context)
+        # A contract that just failed waits its turn, so one unreadable contract never starves the others.
+        now = @clock.call
+        @focus_failed = (@focus_failed || {}).select { |_, at| now - at < FOCUS_RETRY_SECONDS }
         instrument = @store.with do |db|
-          db.exec(<<~SQL).first&.fetch("instrument")
+          db.exec_params(<<~SQL, ["{#{@focus_failed.keys.join(',')}}"]).first&.fetch("instrument")
             SELECT p.instrument FROM #{S}.position_watches w
             JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
             LEFT JOIN #{S}.position_focus_markets m ON m.instrument=p.instrument
             WHERE p.status='open' AND NOT p.hidden AND p.instrument ~ '^[A-Z0-9]{1,20}-[A-Z0-9]{2,10}(-SWAP)?$'
+              AND p.instrument <> ALL($1::text[])
               AND (m.fetched_at IS NULL OR m.fetched_at < now() - interval '1 minute')
             GROUP BY p.instrument, m.fetched_at ORDER BY m.fetched_at NULLS FIRST, p.instrument LIMIT 1
           SQL
         end
         return unless instrument
-        market = context.context(instrument)
+        market = begin
+          context.context(instrument)
+        rescue StandardError
+          @focus_failed[instrument] = now
+          raise
+        end
         @store.with do |db|
           db.exec_params(<<~SQL, [instrument, market.fetch("fetched_at"), JSON.generate(market)])
             INSERT INTO #{S}.position_focus_markets (instrument, fetched_at, market) VALUES ($1,$2,$3)

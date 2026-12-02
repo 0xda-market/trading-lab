@@ -125,6 +125,27 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_an_unreadable_contract_does_not_starve_the_other_focused_contracts
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], @now - 30)
+      observe([position(7, instrument: "AAA-USDT-SWAP", opened_at: @now - 6), position(8, instrument: "BBB-USDT-SWAP", opened_at: @now - 5)], @now)
+      @notes.pending.each { |item| @notes.focus_opening(ALICE, item.fetch("id")) }
+      seen = []
+      context = Object.new
+      context.define_singleton_method(:context) do |name|
+        seen << name
+        raise ArgumentError, "unreadable" if name == "AAA-USDT-SWAP"
+        { "instrument" => name, "fetched_at" => Time.now.utc.iso8601(6) }
+      end
+      assert_raises(ArgumentError) { @notes.refresh_focus_market(context) }
+      @notes.refresh_focus_market(context)
+      assert_equal %w[AAA-USDT-SWAP BBB-USDT-SWAP], seen
+      assert_equal "BBB-USDT-SWAP", @notes.focus_market("BBB-USDT-SWAP").fetch("instrument")
+    end
+  end
+
   def test_prism_delivers_a_confirmed_close_once_to_watchers_of_that_position
     with_database do
       now = @now = Time.now.utc
