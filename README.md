@@ -236,6 +236,12 @@ Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEA
 
 Limits are shares of the budget and the same for every trader: leverage at most 5×, a stake risks at most 2% of the budget at its stop, 10% of it as margin, all open stakes 50%, and the same contract in the same direction 30%, because several traders long one coin are one bet. A plan that can be acted on is remembered (`position_watches.plan_margin`) and counts as exposure for the next one. Trading Lab still places no order: the person does it on the exchange.
 
+### A living card per position
+
+`GET /v1/watch/openings/{id}` (owner-scoped, read only) says how a delivered opening stands now, for the card a person keeps pinned: the trader's position (`open`, `close_pending`, `closed` with its `close_price` and `exchange_closed_at`), its latest mark and unrealized result, the latest market reading, whether the person follows it, and the plan they acted on. It follows nothing and plans nothing; another owner's opening is `404 opening_not_found`.
+
+The plan a person acted on is frozen (`position_watches.plan`): asking for the focus again returns it unchanged, so the stop on the pinned card never moves with the price. A close in the Prism feed carries `opening_notification_id`, the opening that same owner was told about, beside the artifact, so the card about that position can be changed instead of a new message sent.
+
 ### Subscriptions and notifications
 
 A person (through a consumer such as the Telegram bot) can subscribe to a lead trader and be told when that trader opens a position. Trading Lab decides **whether** an opening is worth telling and keeps what was told; the consumer decides how and to whom. Trading Lab still never calls Telegram.

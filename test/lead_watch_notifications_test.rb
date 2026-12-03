@@ -148,6 +148,45 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_a_living_card_reads_its_opening_keeps_its_plan_and_its_close_names_the_opening
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      @notes.subscribe(BOB, CODE, "Lead")
+      observe([], @now - 60)
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 56)], @now - 50)
+      openings = @notes.pending.to_h { |item| [item.fetch("owner_ref"), item.fetch("id").to_i] }
+      @notes.acknowledge(openings.values.map { |id| { "id" => id, "outcome" => "sent" } })
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      call(app, "PUT", "/v1/watch/budget", body: { budget: "1000" }.to_json)
+      first = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/focus").last.dig("data", "plan")
+      assert_equal "go", first["verdict"]
+
+      # The price moves and the budget changes: the plan the person acted on stays as it was.
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "104.0", leverage: "5.0", opened_at: @now - 56)], @now - 40)
+      call(app, "PUT", "/v1/watch/budget", body: { budget: "5000" }.to_json)
+      again = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/focus")
+      assert_equal [200, first], [again.first, again.last.dig("data", "plan")], again.inspect
+
+      status, body = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}")
+      card = body.fetch("data")
+      assert_equal [200, "open", "104.0", true, first], [status, card["status"], card["mark_price"], card["following"], card["plan"]]
+      assert_equal 404, call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}", owner: BOB).first, "another owner's opening is not found"
+      bob = call(app, "GET", "/v1/watch/openings/#{openings[BOB]}", owner: BOB).last.fetch("data")
+      assert_equal [false, nil], [bob["following"], bob["plan"]], "reading follows nothing"
+
+      2.times { |index| observe([], @now - 30 + index) }
+      assert @watch.confirm_close(CODE, { "sub_position_id" => "7", "closed_at" => (@now - 29).iso8601, "close_price" => "103" }, @now - 20)
+      closes = Lab::PrismWatch.new(@store).pending(limit: 10, schema: 2).select { |row| row.dig("artifact", "artifact_kind") == Lab::PrismWatch::CLOSE_KIND }
+      assert_equal({ ALICE => openings[ALICE].to_s, BOB => openings[BOB].to_s }, closes.to_h { |row| [row.fetch("owner_ref"), row.fetch("opening_notification_id")] },
+                   "each owner's close names the opening that owner was told about")
+      refute_equal openings[ALICE], openings[BOB]
+      closed = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.fetch("data")
+      assert_equal %w[closed 103], closed.values_at("status", "close_price")
+      refute_nil closed["exchange_closed_at"]
+    end
+  end
+
   def test_an_unreadable_contract_does_not_starve_the_other_focused_contracts
     with_database do
       @now = Time.now.utc

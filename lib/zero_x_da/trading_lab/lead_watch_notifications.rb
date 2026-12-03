@@ -277,12 +277,41 @@ module ZeroXDA
           SQL
             { instrument: row["instrument"], side: row["side"], margin: row["plan_margin"] }
           end
+          keys = [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]
+          # A plan the person acted on stays as it was: the stop on their pinned card never moves.
+          frozen = db.exec_params("SELECT plan FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", keys).first&.fetch("plan")
+          next JSON.parse(frozen) if frozen
+
           plan = FollowPlan.build(position: opening, instrument: opening.fetch("instrument"), price: price, budget: budget, exposure: exposure)
-          margin = %w[go reduced].include?(plan["verdict"]) ? plan["margin"] : nil
-          db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
-                         [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id"), margin])
+          actionable = %w[go reduced].include?(plan["verdict"])
+          db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4, plan=$5 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
+                         keys + [actionable ? plan["margin"] : nil, actionable ? JSON.generate(plan) : nil])
           plan
         end
+      end
+
+      # How a delivered opening stands now, for the card a person keeps: the trader's position (open, its
+      # close being confirmed, closed with its price) and the latest market reading. Read only: it follows
+      # nothing and plans nothing. Nil unless the opening was delivered to this owner.
+      def opening_status(owner, id)
+        row = @store.with do |db|
+          db.exec_params(<<~SQL, [owner!(owner), id]).first
+            SELECT n.unique_code, e.sub_position_id, e.instrument, p.side, p.leverage, p.open_price, p.mark_price,
+                   p.unrealized_pnl, p.status, p.last_seen_at, p.close_price, p.exchange_closed_at, w.plan,
+                   w.owner_ref IS NOT NULL AS following
+            FROM #{S}.lead_watch_notifications n
+            JOIN #{S}.lead_position_events e ON e.id=n.event_id
+            JOIN #{S}.lead_position_states p ON p.unique_code=n.unique_code AND p.sub_position_id=e.sub_position_id
+            LEFT JOIN #{S}.position_watches w ON w.owner_ref=n.owner_ref AND w.unique_code=n.unique_code AND w.sub_position_id=e.sub_position_id
+            WHERE n.id=$2 AND n.owner_ref=$1 AND n.kind='opened'
+          SQL
+        end
+        return unless row
+
+        times = %w[last_seen_at exchange_closed_at].to_h { |key| [key, row[key] && Time.parse(row[key]).utc.iso8601(3)] }
+        row.except("plan", "following").merge(times).merge(
+          "following" => row["following"] == "t", "plan" => row["plan"] && JSON.parse(row["plan"]), "market" => focus_market(row.fetch("instrument"))
+        )
       end
 
       def recent_channel_signal(instrument)
@@ -385,7 +414,10 @@ module ZeroXDA
             "s.owner_ref IS NOT NULL AS subscribed, e.sub_position_id, e.instrument, e.side, e.leverage, e.open_price, e.size, e.margin, " \
             "e.exchange_opened_at, e.observed_at, round(EXTRACT(EPOCH FROM e.observed_at - e.exchange_opened_at)::numeric, 3) AS detection_lag_seconds, " \
             "q.status AS quote_status, q.reason AS quote_reason, q.last AS quote_last, q.bid AS quote_bid, q.ask AS quote_ask, " \
-            "q.exchange_updated_at AS quote_exchange_updated_at, q.fetched_at AS quote_fetched_at " \
+            "q.exchange_updated_at AS quote_exchange_updated_at, q.fetched_at AS quote_fetched_at, " \
+            "CASE WHEN n.kind = 'closed' THEN (SELECT o.id FROM #{S}.lead_watch_notifications o JOIN #{S}.lead_position_events oe ON oe.id = o.event_id " \
+            "WHERE o.owner_ref = n.owner_ref AND o.kind = 'opened' AND oe.unique_code = n.unique_code AND oe.sub_position_id = e.sub_position_id " \
+            "ORDER BY o.id LIMIT 1) END AS opening_id " \
             "FROM #{S}.lead_watch_notifications n LEFT JOIN #{S}.lead_position_events e ON e.id = n.event_id " \
             "LEFT JOIN #{S}.lead_event_quotes q ON q.event_id = e.id " \
             "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \

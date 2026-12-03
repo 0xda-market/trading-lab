@@ -110,9 +110,13 @@ module ZeroXDA
         end
       end
 
+      # A close names the opening the same owner was told about, so the card about that position can be
+      # changed instead of a new one sent. It stays beside the artifact: the artifact's contract is Prism's.
       def envelope(notification, artifact)
-        { "notification_id" => notification.fetch("id"), "owner_ref" => notification.fetch("owner_ref"),
-          "expires_at" => expiry(notification), "artifact" => artifact }
+        envelope = { "notification_id" => notification.fetch("id"), "owner_ref" => notification.fetch("owner_ref"),
+                     "expires_at" => expiry(notification), "artifact" => artifact }
+        opening = notification["opening_id"]
+        opening ? envelope.merge("opening_notification_id" => opening) : envelope
       end
 
       def expiry(notification)
