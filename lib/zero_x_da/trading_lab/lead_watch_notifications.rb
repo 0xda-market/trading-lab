@@ -240,8 +240,20 @@ module ZeroXDA
             WHERE n.id=$2 AND n.owner_ref=$1 AND n.kind='opened'
           SQL
         end
-        return unless row && position_watch(owner, row["unique_code"], row["sub_position_id"], remove: false)
+        return unless row
+        # A position the owner already follows stays theirs after it closes, so its frozen plan is still
+        # answered; only a new follow needs an open position.
+        return row if following?(owner, row["unique_code"], row["sub_position_id"])
+        return unless position_watch(owner, row["unique_code"], row["sub_position_id"], remove: false)
+
         row
+      end
+
+      def following?(owner, code, position)
+        @store.with do |db|
+          db.exec_params("SELECT 1 FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
+                         [owner!(owner), code, position]).ntuples.positive?
+        end
       end
 
       def budget(owner)

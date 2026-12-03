@@ -187,6 +187,37 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_a_frozen_plan_is_answered_without_a_price_after_the_close_and_under_concurrent_focus
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], @now - 60)
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 56)], @now - 50)
+      id = @notes.pending.first.fetch("id").to_i
+      @notes.set_budget(ALICE, "1000")
+      opening = @notes.focus_opening(ALICE, id)
+
+      # Two focus calls at once, from separate connections: one plan is frozen and both see it.
+      urls = Array.new(2) { Lab::ResearchStore.new(URL) }
+      plans = urls.map { |store| Thread.new { Notes.new(store).follow_plan(ALICE, opening, { "change_24h" => { "last" => "100.0" } }) } }.map(&:value)
+      assert_equal 1, plans.map { |plan| plan["margin"] }.uniq.size
+      frozen = plans.first
+      assert_equal "go", frozen["verdict"]
+
+      # No market reading and no mark: a frozen plan does not need a price.
+      assert_equal frozen, @notes.follow_plan(ALICE, opening.merge("mark_price" => nil), nil)
+
+      # The trader closes: following and its frozen plan still answer; a new follow of a closed one does not.
+      2.times { |index| observe([], @now - 30 + index) }
+      assert @watch.confirm_close(CODE, { "sub_position_id" => "7", "closed_at" => (@now - 29).iso8601, "close_price" => "103" }, @now - 20)
+      again = @notes.focus_opening(ALICE, id)
+      refute_nil again, "the follower's own closed position is still answered"
+      assert_equal frozen, @notes.follow_plan(ALICE, again, nil)
+      @notes.subscribe(BOB, CODE, "Lead")
+      assert_nil @notes.focus_opening(BOB, id), "another owner's opening is not answered"
+    end
+  end
+
   def test_an_unreadable_contract_does_not_starve_the_other_focused_contracts
     with_database do
       @now = Time.now.utc
