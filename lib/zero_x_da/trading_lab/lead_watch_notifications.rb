@@ -268,25 +268,29 @@ module ZeroXDA
         owner = owner!(owner)
         price = market&.dig("change_24h", "last") || opening["mark_price"]
         @store.with do |db|
-          budget = db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner]).first&.fetch("budget")
-          exposure = db.exec_params(<<~SQL, [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]).map do |row|
-            SELECT p.instrument, p.side, w.plan_margin FROM #{S}.position_watches w
-            JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
-            WHERE w.owner_ref=$1 AND w.plan_margin IS NOT NULL AND #{WATCHED_POSITION}
-              AND NOT (w.unique_code=$2 AND w.sub_position_id=$3)
-          SQL
-            { instrument: row["instrument"], side: row["side"], margin: row["plan_margin"] }
-          end
-          keys = [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]
-          # A plan the person acted on stays as it was: the stop on their pinned card never moves.
-          frozen = db.exec_params("SELECT plan FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", keys).first&.fetch("plan")
-          next JSON.parse(frozen) if frozen
+          db.transaction do
+            # Serialize planning for this owner, including exposure across different positions.
+            db.exec_params("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [owner])
+            keys = [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]
+            # A plan the person acted on stays as it was: the stop on their pinned card never moves.
+            frozen = db.exec_params("SELECT plan FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", keys).first&.fetch("plan")
+            next JSON.parse(frozen) if frozen
 
-          plan = FollowPlan.build(position: opening, instrument: opening.fetch("instrument"), price: price, budget: budget, exposure: exposure)
-          actionable = %w[go reduced].include?(plan["verdict"])
-          db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4, plan=$5 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
-                         keys + [actionable ? plan["margin"] : nil, actionable ? JSON.generate(plan) : nil])
-          plan
+            budget = db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner]).first&.fetch("budget")
+            exposure = db.exec_params(<<~SQL, [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]).map do |row|
+              SELECT p.instrument, p.side, w.plan_margin FROM #{S}.position_watches w
+              JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+              WHERE w.owner_ref=$1 AND w.plan_margin IS NOT NULL AND #{WATCHED_POSITION}
+                AND NOT (w.unique_code=$2 AND w.sub_position_id=$3)
+            SQL
+              { instrument: row["instrument"], side: row["side"], margin: row["plan_margin"] }
+            end
+            plan = FollowPlan.build(position: opening, instrument: opening.fetch("instrument"), price: price, budget: budget, exposure: exposure)
+            actionable = %w[go reduced].include?(plan["verdict"])
+            db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4, plan=$5 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
+                           keys + [actionable ? plan["margin"] : nil, actionable ? JSON.generate(plan) : nil])
+            plan
+          end
         end
       end
 
