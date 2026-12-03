@@ -125,7 +125,7 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
-  def test_focus_answers_with_a_plan_from_the_owners_own_budget_and_counts_it_as_exposure
+  def test_only_explicit_paper_acceptance_reserves_owner_scoped_margin
     with_database do
       @now = Time.now.utc
       @notes.subscribe(ALICE, CODE, "Lead")
@@ -136,7 +136,9 @@ class LeadWatchNotificationsTest < Minitest::Test
       ids = @notes.pending.map { |item| item.fetch("id") }
       focus = ->(id, owner = ALICE) { call(app, "PUT", "/v1/watch/openings/#{id}/focus", owner: owner).last.fetch("data") }
       assert_equal "no_budget", focus.call(ids[0]).dig("plan", "verdict")
-      assert_equal [200, { "budget" => nil }], call(app, "GET", "/v1/watch/budget").then { |status, body| [status, body.fetch("data")] }
+      assert_equal({ "budget" => nil, "active_positions" => [] }, call(app, "GET", "/v1/watch/budget").last.fetch("data"))
+      accept = ->(id) { call(app, "PUT", "/v1/watch/openings/#{id}/accept").last.fetch("data") }
+      assert_equal [false, "no_budget"], accept.call(ids[0]).then { |data| [data["accepted"], data.dig("plan", "verdict")] }
       assert_equal 422, call(app, "PUT", "/v1/watch/budget", body: { budget: "5" }.to_json).first
       assert_equal 422, call(app, "PUT", "/v1/watch/budget", body: { budget: "100", extra: 1 }.to_json).first
       assert_equal "1000.00", call(app, "PUT", "/v1/watch/budget", body: { budget: "1000.00" }.to_json).last.dig("data", "budget")
@@ -145,6 +147,22 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal first, focus.call(ids[0]).fetch("plan"), "asking again must not count the same stake twice"
       second = focus.call(ids[1]).fetch("plan")
       assert_equal %w[go 75.47], second.values_at("verdict", "margin")
+      budget = ->(owner = ALICE) { call(app, "GET", "/v1/watch/budget", owner: owner).last.fetch("data").fetch("active_positions") }
+      assert_empty budget.call, "a preview is not an acceptance"
+      assert_equal 404, call(app, "PUT", "/v1/watch/openings/#{ids[0]}/accept", owner: BOB).first
+      assert_equal [true, first], accept.call(ids[0]).values_at("accepted", "plan")
+      assert_equal first, accept.call(ids[0]).fetch("plan"), "a retry preserves the exact accepted plan"
+      assert_equal [{ "instrument" => "ETH-USDT-SWAP", "side" => "long", "margin" => "75.47", "planned_loss" => first.fetch("planned_loss") }],
+                   budget.call
+      assert_equal [true, second], accept.call(ids[1]).values_at("accepted", "plan")
+      assert_equal 2, budget.call.size, "different positions on the same instrument count separately"
+      assert_empty budget.call(BOB)
+      cancel_path = "/v1/watch/openings/#{ids[0]}/accept"
+      assert_equal 404, call(app, "DELETE", cancel_path, owner: BOB).first
+      2.times { assert_equal({ "cancelled" => true }, call(app, "DELETE", cancel_path).last.fetch("data")) }
+      assert_equal 1, budget.call.size
+      assert_equal 404, call(app, "PUT", cancel_path).first, "a replayed acceptance cannot restore released margin"
+      assert_equal [ids.size - 1, true], [@notes.position_watches(ALICE).size, @notes.subscribed?(ALICE, CODE)]
     end
   end
 
@@ -159,7 +177,7 @@ class LeadWatchNotificationsTest < Minitest::Test
       @notes.acknowledge(openings.values.map { |id| { "id" => id, "outcome" => "sent" } })
       app = Lab::HTTPApp.new(token: "test-secret", store: @store)
       call(app, "PUT", "/v1/watch/budget", body: { budget: "1000" }.to_json)
-      first = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/focus").last.dig("data", "plan")
+      first = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/accept").last.dig("data", "plan")
       assert_equal "go", first["verdict"]
 
       # The price moves and the budget changes: the plan the person acted on stays as it was.
@@ -184,10 +202,14 @@ class LeadWatchNotificationsTest < Minitest::Test
       closed = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.fetch("data")
       assert_equal %w[closed 103], closed.values_at("status", "close_price")
       refute_nil closed["exchange_closed_at"]
+      assert_empty call(app, "GET", "/v1/watch/budget").last.dig("data", "active_positions")
+      assert_equal 200, call(app, "DELETE", "/v1/watch/openings/#{openings[ALICE]}/accept").first
+      assert_equal first, call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.dig("data", "plan"),
+                   "a cancellation after confirmed close is a no-op"
     end
   end
 
-  def test_a_frozen_plan_is_answered_without_a_price_after_the_close_and_under_concurrent_focus
+  def test_a_frozen_plan_is_answered_without_a_price_after_the_close_and_under_concurrent_acceptance
     with_database do
       @now = Time.now.utc
       @notes.subscribe(ALICE, CODE, "Lead")
@@ -197,9 +219,9 @@ class LeadWatchNotificationsTest < Minitest::Test
       @notes.set_budget(ALICE, "1000")
       opening = @notes.focus_opening(ALICE, id)
 
-      # Two focus calls at once, from separate connections: one plan is frozen and both see it.
+      # Two accept calls at once, from separate connections: one plan is frozen and both see it.
       urls = Array.new(2) { Lab::ResearchStore.new(URL) }
-      plans = urls.map { |store| Thread.new { Notes.new(store).follow_plan(ALICE, opening, { "change_24h" => { "last" => "100.0" } }) } }.map(&:value)
+      plans = urls.map { |store| Thread.new { Notes.new(store).follow_plan(ALICE, opening, { "change_24h" => { "last" => "100.0" } }, accept: true) } }.map(&:value)
       assert_equal 1, plans.map { |plan| plan["margin"] }.uniq.size
       frozen = plans.first
       assert_equal "go", frozen["verdict"]

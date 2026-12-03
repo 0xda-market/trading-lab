@@ -262,47 +262,128 @@ module ZeroXDA
         end
       end
 
+      # Project only explicitly accepted plans; old plan_margin-only previews are not consent.
+      def budget_view(owner)
+        row = @store.with do |db|
+          db.exec_params(<<~SQL, [owner!(owner)]).first
+            SELECT (SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1) AS budget,
+                   COALESCE(jsonb_agg(jsonb_build_object(
+                     'instrument', p.instrument, 'side', p.side, 'margin', w.plan->>'margin',
+                     'planned_loss', w.plan->>'planned_loss', 'status', p.status
+                   ) ORDER BY w.created_at, w.unique_code, w.sub_position_id), '[]'::jsonb) AS active_positions
+            FROM #{S}.position_watches w JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+            WHERE w.owner_ref=$1 AND w.plan IS NOT NULL AND p.status <> 'closed'
+          SQL
+        end
+        positions = JSON.parse(row.fetch("active_positions"))
+        unknown = positions.any? { |position| position["status"] == "close_unconfirmed" }
+        { "budget" => row["budget"], "active_positions" => unknown ? nil : positions.map { |position| position.except("status") } }
+      end
+
       # Whole units or cents, from one USDT up: a budget is a sum a person can lose, not a rounding.
       def set_budget(owner, amount)
         raise ArgumentError, "budget must be a number of USDT from 10 to 1000000" unless amount.is_a?(String) && /\A\d{1,7}(?:\.\d{1,2})?\z/.match?(amount) &&
                                                                                           (10..1_000_000).cover?(BigDecimal(amount))
+        owner = owner!(owner)
         @store.with do |db|
-          db.exec_params(<<~SQL, [owner!(owner), amount, @clock.call.iso8601(6)]).first.fetch("budget")
-            INSERT INTO #{S}.follow_budgets (owner_ref, budget, updated_at) VALUES ($1,$2,$3)
-            ON CONFLICT (owner_ref) DO UPDATE SET budget=EXCLUDED.budget, updated_at=EXCLUDED.updated_at RETURNING budget
-          SQL
+          db.transaction do
+            lock_owner(db, owner)
+            db.exec_params(<<~SQL, [owner, amount, @clock.call.iso8601(6)]).first.fetch("budget")
+              INSERT INTO #{S}.follow_budgets (owner_ref, budget, updated_at) VALUES ($1,$2,$3)
+              ON CONFLICT (owner_ref) DO UPDATE SET budget=EXCLUDED.budget, updated_at=EXCLUDED.updated_at RETURNING budget
+            SQL
+          end
         end
       end
 
-      # The plan for a confirmed opening against the person's own budget and their other open stakes.
-      # A plan that can be acted on is remembered, so the next opening counts it as exposure.
-      def follow_plan(owner, opening, market)
+      # Focus returns a preview. Only an explicit accept freezes an actionable plan and reserves margin.
+      def follow_plan(owner, opening, market, accept: false)
         owner = owner!(owner)
-        price = market&.dig("change_24h", "last") || opening["mark_price"]
         @store.with do |db|
           db.transaction do
-            # Serialize planning for this owner, including exposure across different positions.
-            db.exec_params("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [owner])
+            # Serialize exposure across different positions for this owner, including budget changes.
+            lock_owner(db, owner)
             keys = [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]
-            # A plan the person acted on stays as it was: the stop on their pinned card never moves.
-            frozen = db.exec_params("SELECT plan FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", keys).first&.fetch("plan")
-            next JSON.parse(frozen) if frozen
+            next if accept && acceptance_cancelled?(db, keys)
 
-            budget = db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner]).first&.fetch("budget")
-            exposure = db.exec_params(<<~SQL, [owner, opening.fetch("unique_code"), opening.fetch("sub_position_id")]).map do |row|
-              SELECT p.instrument, p.side, w.plan_margin FROM #{S}.position_watches w
-              JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
-              WHERE w.owner_ref=$1 AND w.plan_margin IS NOT NULL AND #{WATCHED_POSITION}
-                AND NOT (w.unique_code=$2 AND w.sub_position_id=$3)
+            current = db.exec_params(<<~SQL, keys).first
+              SELECT w.plan, p.status, p.hidden, p.side, p.leverage, p.open_price, p.mark_price, p.last_seen_at
+              FROM #{S}.position_watches w JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+              WHERE w.owner_ref=$1 AND w.unique_code=$2 AND w.sub_position_id=$3
+              FOR UPDATE OF w FOR SHARE OF p
             SQL
-              { instrument: row["instrument"], side: row["side"], margin: row["plan_margin"] }
+            next unless current
+            next JSON.parse(current["plan"]) if current["plan"]
+            next if accept && !accepting_open_position?(current)
+
+            price = market&.dig("change_24h", "last") || current["mark_price"]
+            budget = db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner]).first&.fetch("budget")
+            instrument = opening.fetch("instrument")
+            plan = FollowPlan.build(position: current, instrument: instrument, price: price, budget: budget, exposure: reserved_exposure(db, keys))
+            if accept && %w[go reduced].include?(plan["verdict"])
+              db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4, plan=$5 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
+                             keys + [plan.fetch("margin"), JSON.generate(plan)])
             end
-            plan = FollowPlan.build(position: opening, instrument: opening.fetch("instrument"), price: price, budget: budget, exposure: exposure)
-            actionable = %w[go reduced].include?(plan["verdict"])
-            db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4, plan=$5 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
-                           keys + [actionable ? plan["margin"] : nil, actionable ? JSON.generate(plan) : nil])
             plan
           end
+        end
+      end
+
+      # Cancels the paper acceptance only. This never calls an exchange or unsubscribes a trader.
+      def cancel_acceptance(owner, id)
+        owner = owner!(owner)
+        @store.with do |db|
+          db.transaction do
+            lock_owner(db, owner)
+            position = db.exec_params(<<~SQL, [owner, id]).first
+              SELECT n.unique_code, e.sub_position_id, p.status
+              FROM #{S}.lead_watch_notifications n
+              JOIN #{S}.lead_position_events e ON e.id=n.event_id
+              JOIN #{S}.lead_position_states p ON p.unique_code=n.unique_code AND p.sub_position_id=e.sub_position_id
+              WHERE n.owner_ref=$1 AND n.id=$2 AND n.kind='opened'
+              FOR SHARE OF p
+            SQL
+            next unless position
+
+            if position["status"] != "closed"
+              keys = [owner, position.fetch("unique_code"), position.fetch("sub_position_id")]
+              db.exec_params(<<~SQL, keys)
+                INSERT INTO #{S}.cancelled_paper_acceptances (owner_ref, unique_code, sub_position_id)
+                VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
+              SQL
+              db.exec_params("DELETE FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", keys)
+            end
+            { "cancelled" => true }
+          end
+        end
+      end
+
+      def acceptance_cancelled?(db, keys)
+        db.exec_params(<<~SQL, keys).ntuples.positive?
+          SELECT 1 FROM #{S}.cancelled_paper_acceptances
+          WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3
+        SQL
+      end
+
+      def accepting_open_position?(position)
+        return false unless position["status"] == "open" && position["hidden"] == "f"
+
+        age = @clock.call - Time.parse(position.fetch("last_seen_at"))
+        age.between?(0, MAX_LAG_SECONDS)
+      end
+
+      def lock_owner(db, owner)
+        db.exec_params("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [owner])
+      end
+
+      def reserved_exposure(db, keys)
+        db.exec_params(<<~SQL, keys).map do |row|
+          SELECT p.instrument, p.side, w.plan_margin FROM #{S}.position_watches w
+          JOIN #{S}.lead_position_states p USING (unique_code, sub_position_id)
+          WHERE w.owner_ref=$1 AND w.plan IS NOT NULL AND p.status <> 'closed'
+            AND NOT (w.unique_code=$2 AND w.sub_position_id=$3)
+        SQL
+          { instrument: row["instrument"], side: row["side"], margin: row["plan_margin"] }
         end
       end
 
@@ -361,12 +442,28 @@ module ZeroXDA
         @store.with do |db|
           params = [owner, code, position]
           if remove
-            removed = db.exec_params("DELETE FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", params)
-            next { "removed" => removed.cmd_tuples.positive? }
+            result = db.transaction do
+              lock_owner(db, owner)
+              removed = db.exec_params(<<~SQL, params)
+                DELETE FROM #{S}.position_watches w USING #{S}.lead_position_states p
+                WHERE w.owner_ref=$1 AND w.unique_code=$2 AND w.sub_position_id=$3
+                  AND p.unique_code=w.unique_code AND p.sub_position_id=w.sub_position_id
+                  AND (w.plan IS NULL OR p.status='closed')
+              SQL
+              protected_watch = db.exec_params(<<~SQL, params).first
+                SELECT 1 FROM #{S}.position_watches
+                WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3 AND plan IS NOT NULL
+              SQL
+              protected_watch ? nil : { "removed" => removed.cmd_tuples.positive? }
+            end
+            next result
           end
           db.transaction do
             # The same lock as subscriptions: both count against what one owner may ask the watcher to follow.
             db.exec_params("SELECT pg_advisory_xact_lock(hashtext('lead_watch:subscriptions'))", [])
+            lock_owner(db, owner)
+            next if acceptance_cancelled?(db, params)
+
             existing = db.exec_params("SELECT 1 FROM #{S}.position_watches WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3", params).ntuples.positive?
             unless existing
               mine = Integer(db.exec_params(<<~SQL, [owner]).first["count"], 10)
