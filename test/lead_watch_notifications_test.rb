@@ -125,7 +125,7 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
-  def test_focus_answers_with_a_plan_from_the_owners_own_budget_and_counts_it_as_exposure
+  def test_only_explicit_paper_acceptance_reserves_owner_scoped_margin
     with_database do
       @now = Time.now.utc
       @notes.subscribe(ALICE, CODE, "Lead")
@@ -136,7 +136,9 @@ class LeadWatchNotificationsTest < Minitest::Test
       ids = @notes.pending.map { |item| item.fetch("id") }
       focus = ->(id, owner = ALICE) { call(app, "PUT", "/v1/watch/openings/#{id}/focus", owner: owner).last.fetch("data") }
       assert_equal "no_budget", focus.call(ids[0]).dig("plan", "verdict")
-      assert_equal [200, { "budget" => nil }], call(app, "GET", "/v1/watch/budget").then { |status, body| [status, body.fetch("data")] }
+      assert_equal({ "budget" => nil, "active_positions" => [] }, call(app, "GET", "/v1/watch/budget").last.fetch("data"))
+      accept = ->(id) { call(app, "PUT", "/v1/watch/openings/#{id}/accept").last.fetch("data") }
+      assert_equal [false, "no_budget"], accept.call(ids[0]).then { |data| [data["accepted"], data.dig("plan", "verdict")] }
       assert_equal 422, call(app, "PUT", "/v1/watch/budget", body: { budget: "5" }.to_json).first
       assert_equal 422, call(app, "PUT", "/v1/watch/budget", body: { budget: "100", extra: 1 }.to_json).first
       assert_equal "1000.00", call(app, "PUT", "/v1/watch/budget", body: { budget: "1000.00" }.to_json).last.dig("data", "budget")
@@ -145,6 +147,96 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal first, focus.call(ids[0]).fetch("plan"), "asking again must not count the same stake twice"
       second = focus.call(ids[1]).fetch("plan")
       assert_equal %w[go 75.47], second.values_at("verdict", "margin")
+      budget = ->(owner = ALICE) { call(app, "GET", "/v1/watch/budget", owner: owner).last.fetch("data").fetch("active_positions") }
+      assert_empty budget.call, "a preview is not an acceptance"
+      assert_equal 404, call(app, "PUT", "/v1/watch/openings/#{ids[0]}/accept", owner: BOB).first
+      assert_equal [true, first], accept.call(ids[0]).values_at("accepted", "plan")
+      assert_equal first, accept.call(ids[0]).fetch("plan"), "a retry preserves the exact accepted plan"
+      assert_equal [{ "instrument" => "ETH-USDT-SWAP", "side" => "long", "margin" => "75.47", "planned_loss" => first.fetch("planned_loss") }],
+                   budget.call
+      assert_equal [true, second], accept.call(ids[1]).values_at("accepted", "plan")
+      assert_equal 2, budget.call.size, "different positions on the same instrument count separately"
+      assert_empty budget.call(BOB)
+      cancel_path = "/v1/watch/openings/#{ids[0]}/accept"
+      assert_equal 404, call(app, "DELETE", cancel_path, owner: BOB).first
+      2.times { assert_equal({ "cancelled" => true }, call(app, "DELETE", cancel_path).last.fetch("data")) }
+      assert_equal 1, budget.call.size
+      assert_equal 404, call(app, "PUT", cancel_path).first, "a replayed acceptance cannot restore released margin"
+      assert_equal [ids.size - 1, true], [@notes.position_watches(ALICE).size, @notes.subscribed?(ALICE, CODE)]
+    end
+  end
+
+  def test_a_living_card_reads_its_opening_keeps_its_plan_and_its_close_names_the_opening
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      @notes.subscribe(BOB, CODE, "Lead")
+      observe([], @now - 60)
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 56)], @now - 50)
+      openings = @notes.pending.to_h { |item| [item.fetch("owner_ref"), item.fetch("id").to_i] }
+      @notes.acknowledge(openings.values.map { |id| { "id" => id, "outcome" => "sent" } })
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      call(app, "PUT", "/v1/watch/budget", body: { budget: "1000" }.to_json)
+      first = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/accept").last.dig("data", "plan")
+      assert_equal "go", first["verdict"]
+
+      # The price moves and the budget changes: the plan the person acted on stays as it was.
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "104.0", leverage: "5.0", opened_at: @now - 56)], @now - 40)
+      call(app, "PUT", "/v1/watch/budget", body: { budget: "5000" }.to_json)
+      again = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/focus")
+      assert_equal [200, first], [again.first, again.last.dig("data", "plan")], again.inspect
+
+      status, body = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}")
+      card = body.fetch("data")
+      assert_equal [200, "open", "104.0", true, first], [status, card["status"], card["mark_price"], card["following"], card["plan"]]
+      assert_equal 404, call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}", owner: BOB).first, "another owner's opening is not found"
+      bob = call(app, "GET", "/v1/watch/openings/#{openings[BOB]}", owner: BOB).last.fetch("data")
+      assert_equal [false, nil], [bob["following"], bob["plan"]], "reading follows nothing"
+
+      2.times { |index| observe([], @now - 30 + index) }
+      assert @watch.confirm_close(CODE, { "sub_position_id" => "7", "closed_at" => (@now - 29).iso8601, "close_price" => "103" }, @now - 20)
+      closes = Lab::PrismWatch.new(@store).pending(limit: 10, schema: 2).select { |row| row.dig("artifact", "artifact_kind") == Lab::PrismWatch::CLOSE_KIND }
+      assert_equal({ ALICE => openings[ALICE].to_s, BOB => openings[BOB].to_s }, closes.to_h { |row| [row.fetch("owner_ref"), row.fetch("opening_notification_id")] },
+                   "each owner's close names the opening that owner was told about")
+      refute_equal openings[ALICE], openings[BOB]
+      closed = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.fetch("data")
+      assert_equal %w[closed 103], closed.values_at("status", "close_price")
+      refute_nil closed["exchange_closed_at"]
+      assert_empty call(app, "GET", "/v1/watch/budget").last.dig("data", "active_positions")
+      assert_equal 200, call(app, "DELETE", "/v1/watch/openings/#{openings[ALICE]}/accept").first
+      assert_equal first, call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.dig("data", "plan"),
+                   "a cancellation after confirmed close is a no-op"
+    end
+  end
+
+  def test_a_frozen_plan_is_answered_without_a_price_after_the_close_and_under_concurrent_acceptance
+    with_database do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], @now - 60)
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 56)], @now - 50)
+      id = @notes.pending.first.fetch("id").to_i
+      @notes.set_budget(ALICE, "1000")
+      opening = @notes.focus_opening(ALICE, id)
+
+      # Two accept calls at once, from separate connections: one plan is frozen and both see it.
+      urls = Array.new(2) { Lab::ResearchStore.new(URL) }
+      plans = urls.map { |store| Thread.new { Notes.new(store).follow_plan(ALICE, opening, { "change_24h" => { "last" => "100.0" } }, accept: true) } }.map(&:value)
+      assert_equal 1, plans.map { |plan| plan["margin"] }.uniq.size
+      frozen = plans.first
+      assert_equal "go", frozen["verdict"]
+
+      # No market reading and no mark: a frozen plan does not need a price.
+      assert_equal frozen, @notes.follow_plan(ALICE, opening.merge("mark_price" => nil), nil)
+
+      # The trader closes: following and its frozen plan still answer; a new follow of a closed one does not.
+      2.times { |index| observe([], @now - 30 + index) }
+      assert @watch.confirm_close(CODE, { "sub_position_id" => "7", "closed_at" => (@now - 29).iso8601, "close_price" => "103" }, @now - 20)
+      again = @notes.focus_opening(ALICE, id)
+      refute_nil again, "the follower's own closed position is still answered"
+      assert_equal frozen, @notes.follow_plan(ALICE, again, nil)
+      @notes.subscribe(BOB, CODE, "Lead")
+      assert_nil @notes.focus_opening(BOB, id), "another owner's opening is not answered"
     end
   end
 
