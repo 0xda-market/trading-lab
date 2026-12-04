@@ -179,7 +179,12 @@ module ZeroXDA
 
       # The compact verdict of `unique_code` for a notification (see LeadTraderScore.summary).
       def record_summary(unique_code)
-        @store.with { |db| LeadTraderScore.summary(LeadTraderScore.score(trades(db, unique_code))) }
+        @store.with { |db| record_summary_in(db, unique_code) }
+      end
+
+      # The same, on a connection the caller already holds (the store's one connection is not re-entrant).
+      def record_summary_in(db, unique_code)
+        LeadTraderScore.summary(LeadTraderScore.score(trades(db, unique_code)))
       end
 
       # Positions of `unique_code` gone from its reads whose close is not confirmed yet, with the
