@@ -319,7 +319,9 @@ module ZeroXDA
             price = market&.dig("change_24h", "last") || current["mark_price"]
             budget = db.exec_params("SELECT budget FROM #{S}.follow_budgets WHERE owner_ref=$1", [owner]).first&.fetch("budget")
             instrument = opening.fetch("instrument")
-            plan = FollowPlan.build(position: current, instrument: instrument, price: price, budget: budget, exposure: reserved_exposure(db, keys))
+            record = trader_record(db, opening.fetch("unique_code"))
+            plan = FollowPlan.build(position: current, instrument: instrument, price: price, budget: budget,
+                                    exposure: reserved_exposure(db, keys), record: record)
             if accept && %w[go reduced].include?(plan["verdict"])
               db.exec_params("UPDATE #{S}.position_watches SET plan_margin=$4, plan=$5 WHERE owner_ref=$1 AND unique_code=$2 AND sub_position_id=$3",
                              keys + [plan.fetch("margin"), JSON.generate(plan)])
@@ -357,6 +359,12 @@ module ZeroXDA
           end
         end
       end
+
+      # The trader's record on the connection the plan's transaction already holds.
+      def trader_record(db, unique_code)
+        LeadWatchStore.new(@store).record_summary_in(db, unique_code)
+      end
+      private :trader_record
 
       def acceptance_cancelled?(db, keys)
         db.exec_params(<<~SQL, keys).ntuples.positive?

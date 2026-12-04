@@ -20,9 +20,15 @@ module ZeroXDA
     #     the same contract in the same direction at most SAME_SIDE_SHARE of it, because several
     #     traders long the same coin are one bet, not several;
     #   * a price that has already run LATE_DRIFT past the trader's entry is a worse bet than the
-    #     trader's, so the plan says "late" instead of chasing.
+    #     trader's, so the plan says "late" instead of chasing;
+    #   * a trader above MAX_TRADER_LEVERAGE is not followed at all: a move of a few percent liquidates
+    #     the trader, the lab's signal comes minutes late, and the follower's stop is not his;
+    #   * a trader the lab has measured on fewer than MIN_MEASURED_TRADES trades is not followed: a
+    #     hit rate on so few is luck as often as skill.
     class FollowPlan
       MAX_LEVERAGE = 5
+      MAX_TRADER_LEVERAGE = 20
+      MIN_MEASURED_TRADES = 20
       LOSS_AT_STOP = BigDecimal("0.25")
       MAX_LOSS_SHARE = BigDecimal("0.02")
       STAKE_SHARE = BigDecimal("0.10")
@@ -35,8 +41,11 @@ module ZeroXDA
       VERDICTS = %w[go reduced late blocked no_budget no_price].freeze
 
       # `position` has side, leverage, open_price; `price` is what a follower could enter at now;
-      # `exposure` lists the person's other open stakes as { instrument:, side:, margin: }.
-      def self.build(position:, instrument:, price:, budget:, exposure: [])
+      # `exposure` lists the person's other open stakes as { instrument:, side:, margin: }; `record` is
+      # the trader's LeadTraderScore.summary, and a trader without one is a trader without a record.
+      def self.build(position:, instrument:, price:, budget:, exposure: [], record: nil)
+        refusal = refuse(position, record)
+        return refusal if refusal
         return { "verdict" => "no_budget" } if budget.nil?
         return { "verdict" => "no_price" } if price.nil?
 
@@ -74,11 +83,24 @@ module ZeroXDA
                    "loss_at_stop_share" => plain(LOSS_AT_STOP), "fee_bps_per_side" => FEE_BPS, "slippage_bps_per_side" => SLIPPAGE_BPS)
       end
 
+      # A trader nobody should copy is refused before anything about the person's budget is asked.
+      def self.refuse(position, record)
+        leverage = BigDecimal(position.fetch("leverage").to_s)
+        measured = record && record["trades_measured"]
+        reason = if leverage > MAX_TRADER_LEVERAGE then "leverage_too_high"
+                 elsif measured.nil? || measured < MIN_MEASURED_TRADES then "thin_record"
+                 end
+        return unless reason
+
+        { "verdict" => "blocked", "reason" => reason, "side" => position.fetch("side"), "leverage" => plain(leverage),
+          "trades_measured" => measured || 0, "min_trades" => MIN_MEASURED_TRADES, "max_leverage" => MAX_TRADER_LEVERAGE }
+      end
+
       def self.plain(value) = value.to_s("F")
 
       # Keep four significant digits past the integer part for cheap coins, two for expensive ones.
       def self.price_places(price) = price >= 100 ? 2 : price >= 1 ? 4 : 8
-      private_class_method :plain, :price_places
+      private_class_method :refuse, :plain, :price_places
     end
   end
 end

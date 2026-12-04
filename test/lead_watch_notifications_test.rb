@@ -65,7 +65,24 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
-  def with_database(okx: FakeOkx.new)
+  # Seeding twenty measured trades per test would bury what each test is about. A trader is
+  # experienced unless a test says otherwise; the rule itself is tested on the real record below.
+  module Experience
+    class << self
+      attr_accessor :trades
+    end
+
+    private
+
+    def trader_record(db, unique_code)
+      real = super
+      Experience.trades ? real.merge("trades_measured" => Experience.trades) : real
+    end
+  end
+  Notes.prepend(Experience)
+
+  def with_database(okx: FakeOkx.new, trades: 25)
+    Experience.trades = trades
     flunk "TRADING_LAB_TEST_DATABASE_URL is required in CI" if URL.empty? && ENV["CI"]
     skip "set TRADING_LAB_TEST_DATABASE_URL to a disposable database" if URL.empty?
     @store = Lab::ResearchStore.new(URL)
@@ -237,6 +254,25 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal frozen, @notes.follow_plan(ALICE, again, nil)
       @notes.subscribe(BOB, CODE, "Lead")
       assert_nil @notes.focus_opening(BOB, id), "another owner's opening is not answered"
+    end
+  end
+
+  def test_a_trader_the_lab_has_barely_measured_is_not_followed_and_a_high_leverage_one_is_not_either
+    with_database(trades: nil) do
+      @now = Time.now.utc
+      @notes.subscribe(ALICE, CODE, "Lead")
+      observe([], @now - 30)
+      observe([position(7, leverage: "5.0", opened_at: @now - 5), position(8, leverage: "100.0", opened_at: @now - 4)], @now)
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      call(app, "PUT", "/v1/watch/budget", body: { budget: "1000.00" }.to_json)
+      ids = @notes.pending.map { |item| item.fetch("id") }
+      plans = ids.map { |id| call(app, "PUT", "/v1/watch/openings/#{id}/focus").last.dig("data", "plan") }
+      assert_equal [%w[blocked thin_record], %w[blocked leverage_too_high]], plans.map { |plan| plan.values_at("verdict", "reason") }
+      Experience.trades = 25
+      plans = ids.map { |id| call(app, "PUT", "/v1/watch/openings/#{id}/focus").last.dig("data", "plan") }
+      assert_equal [["go", nil], %w[blocked leverage_too_high]], plans.map { |plan| plan.values_at("verdict", "reason") }
+      accepted = call(app, "PUT", "/v1/watch/openings/#{ids[1]}/accept").last.fetch("data")
+      assert_equal [false, "leverage_too_high"], [accepted["accepted"], accepted.dig("plan", "reason")]
     end
   end
 
