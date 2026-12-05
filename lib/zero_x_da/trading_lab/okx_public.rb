@@ -80,7 +80,8 @@ module ZeroXDA
       # OKX limits are per IP and per endpoint, so every endpoint family passes the throttle
       # its instances share and the minimum spacing its documented limit allows.
       def initialize(throttle:, min_interval:, transport: self.class.default_transport, clock: self.class.monotonic,
-                     sleeper: ->(seconds) { sleep(seconds) }, origin: ORIGIN)
+                     sleeper: ->(seconds) { sleep(seconds) }, origin: ORIGIN, log: ->(line) { warn(line) })
+        @log = log
         @origin = origin
         @transport = transport
         @clock = clock
@@ -93,7 +94,7 @@ module ZeroXDA
         uri = URI("#{@origin}#{path}?#{URI.encode_www_form(query)}")
         throttle
         status, body = @transport.call(uri)
-        raise RateLimited, "OKX rate limit reached" if status == 429
+        rate_limited(path, "http_429") if status == 429
         raise TransientError, "OKX responded with HTTP #{status}" if [408, 500, 502, 503, 504].include?(status)
         raise Error, "OKX responded with HTTP #{status}" unless status == 200
         raise Error, "OKX response is too large" if body.bytesize > MAX_BODY_BYTES # injected transports
@@ -108,7 +109,7 @@ module ZeroXDA
         document = get(path, query)
         raise Error, "OKX response is not an object" unless document.is_a?(Hash)
         code = document["code"].to_s
-        raise RateLimited, "OKX rate limit reached" if code == "50011"
+        rate_limited(path, "okx_code_50011") if code == "50011"
         raise UnknownInstrument, "OKX does not list this instrument" if code == "51001"
         raise Error, "OKX error #{code}: #{document['msg']}" unless code == "0"
         data = document["data"]
@@ -121,6 +122,14 @@ module ZeroXDA
       end
 
       private
+
+      # Every refusal is logged once, with the endpoint and why, so an operator can tell which family of
+      # requests hits OKX's per-IP limit. Only the constant path is written, never the query (it names
+      # traders) or anything OKX answered.
+      def rate_limited(path, via)
+        @log.call("okx rate_limited path=#{path} via=#{via}")
+        raise RateLimited, "OKX rate limit reached"
+      end
 
       def throttle
         @throttle[:lock].synchronize do
