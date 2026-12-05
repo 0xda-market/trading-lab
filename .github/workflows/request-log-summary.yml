@@ -1,0 +1,44 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+
+# Asks aiaiaiai-org/infra for a read-only, counts-only summary of this repository's workloads' logs
+# (rate limits, HTTP statuses, upstream codes, reconnects, restarts) and prints the answer. Holds no
+# credential for infra: it files a request as a deployment in this repository and reads infra's public
+# answer. Infra's Relay diagnostics picks it up within about 15 minutes. See infra
+# docs/producer-diagnostics.md. Changes nothing on any server.
+name: Request log summary
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Hours of container logs to summarize (1-168)
+        required: false
+        type: string
+        default: '24'
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: request-log-summary
+  cancel-in-progress: false
+
+jobs:
+  request:
+    name: Request and read the log summary
+    # Infra honours only requests made from the default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Request the summary and wait for infra's answer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOURS: ${{ inputs.hours }}
+        run: scripts/request-log-summary.sh "$HOURS"
