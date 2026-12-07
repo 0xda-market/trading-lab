@@ -242,10 +242,12 @@ class PrismFeedV2Test < Minitest::Test
       items = feed
       alice = items.select { |item| item["owner_ref"] == ALICE }
       assert_equal %w[trading.lead-close trading.lead-loss-streak trading.lead-opening], alice.map { |item| item.dig("artifact", "artifact_kind") }.sort
-      ids = alice.map { |item| Integer(item["notification_id"], 10) }
+      # A consumer acknowledges with the ids exactly as the feed served them.
+      ids = alice.map { |item| item["notification_id"] }
+      assert(ids.all?(Integer), "the feed serves ids as integers, the type an acknowledgement needs")
       ack = ->(rows) { JSON.generate(acks: rows.map { |id| { id: id, outcome: "sent" } }) }
-      streak_id = Integer(alice.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-loss-streak" }["notification_id"], 10)
-      close_id = Integer(alice.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }["notification_id"], 10)
+      streak_id = alice.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-loss-streak" }["notification_id"]
+      close_id = alice.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }["notification_id"]
       assert_equal 422, call("POST", "/v1/watch/notifications/acks", body: ack.call([close_id])).first, "a close is not part of the plain feed"
       assert_equal [200, 3], call("POST", "/v1/watch/prism-notifications/acks", body: ack.call(ids)).then { |status, body| [status, body.dig("data", "recorded")] }
       assert_empty feed.select { |item| item["owner_ref"] == ALICE }

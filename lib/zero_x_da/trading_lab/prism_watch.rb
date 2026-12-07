@@ -87,7 +87,7 @@ module ZeroXDA
 
       def pending_v1(limit)
         LeadWatchNotifications.new(@store).pending(limit: limit, opening: true).map do |notification|
-          id = notification.fetch("id")
+          id = notification_id(notification.fetch("id"))
           {
             "notification_id" => id,
             "owner_ref" => notification.fetch("owner_ref"),
@@ -113,10 +113,16 @@ module ZeroXDA
       # A close names the opening the same owner was told about, so the card about that position can be
       # changed instead of a new one sent. It stays beside the artifact: the artifact's contract is Prism's.
       def envelope(notification, artifact)
-        envelope = { "notification_id" => notification.fetch("id"), "owner_ref" => notification.fetch("owner_ref"),
+        envelope = { "notification_id" => notification_id(notification.fetch("id")), "owner_ref" => notification.fetch("owner_ref"),
                      "expires_at" => expiry(notification), "artifact" => artifact }
         opening = notification["opening_id"]
-        opening ? envelope.merge("opening_notification_id" => opening) : envelope
+        opening ? envelope.merge("opening_notification_id" => notification_id(opening)) : envelope
+      end
+
+      # PostgreSQL hands ids over as text, but an acknowledgement must name the id as the integer it
+      # is: the feed serves it that way, so a consumer can send back exactly what it was given.
+      def notification_id(value)
+        Integer(value.to_s, 10)
       end
 
       def expiry(notification)
