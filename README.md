@@ -406,3 +406,12 @@ manufacturing a successful preview.
 
 Optional `--news` is a reviewed JSON array of up to three objects with `title`, HTTPS `url`, and `published_at` (ISO 8601 with an offset, inside the same week).
 Omit the file to emit no news. This command never sends Telegram messages and does not enable scheduling.
+
+### Sending it (manual)
+
+**Send weekly digest** (`.github/workflows/send-weekly-digest.yml`, dispatch only, default branch) builds the digest
+here, renders it with Prism Hub and the Porter that Hub's Dockerfile pins (`PRISM_HUB_REV`), and files the rendered
+delivery intent as a job request for Market Bot (`scripts/request-job.sh`). It holds no Telegram or server credential:
+infra runs the `weekly-digest` job that Market Bot's workload contract declares, and Market Bot sends it to
+`admins` (a test) or `brokers` (brokers and admins), skipping anyone it already sent that digest to. The run prints the
+rendered text and Market Bot's counts. See infra `docs/producer-jobs.md`.
