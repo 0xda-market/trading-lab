@@ -21,6 +21,11 @@ on:
         description: End of the 7-day window, ISO 8601 with a UTC offset (default now)
         required: false
         type: string
+      wait_minutes:
+        description: How long to wait for infra's answer before leaving the request filed (0-30)
+        required: false
+        type: string
+        default: '20'
 
 permissions:
   contents: read
@@ -101,7 +106,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AUDIENCE: ${{ inputs.audience }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
         run: |
           set -Eeuo pipefail
+          [[ "$WAIT_MINUTES" =~ ^[0-9]{1,2}$ ]] && (( WAIT_MINUTES <= 30 ))
+          export WAIT_SECONDS=$(( WAIT_MINUTES * 60 ))
           scripts/request-job.sh market-bot-production weekly-digest \
             "$(jq -cn --arg audience "$AUDIENCE" '{audience: $audience}')" "$RUNNER_TEMP/intent.json"

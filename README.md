@@ -414,4 +414,6 @@ here, renders it with Prism Hub and the Porter that Hub's Dockerfile pins (`PRIS
 delivery intent as a job request for Market Bot (`scripts/request-job.sh`). It holds no Telegram or server credential:
 infra runs the `weekly-digest` job that Market Bot's workload contract declares, and Market Bot sends it to
 `admins` (a test) or `brokers` (brokers and admins), skipping anyone it already sent that digest to. The run prints the
-rendered text and Market Bot's counts. See infra `docs/producer-jobs.md`.
+rendered text and Market Bot's counts. Infra's relay runs on a best-effort schedule (often hours apart) and honours a
+request for 12 hours; if it has not answered within `wait_minutes`, the run ends with a warning and the request stays
+filed. Dispatching infra's **Relay jobs** runs it at once. See infra `docs/producer-jobs.md`.

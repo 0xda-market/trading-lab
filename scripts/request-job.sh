@@ -20,7 +20,9 @@ input_path="${4:-}"
 jq -e 'type == "object"' <<<"$arguments" > /dev/null || { echo "arguments must be a JSON object" >&2; exit 2; }
 repo="${GITHUB_REPOSITORY:?}"
 infra="${INFRA_REPOSITORY:-aiaiaiai-org/infra}"
-wait_seconds="${WAIT_SECONDS:-1500}"
+# Infra's relay runs on a best-effort schedule, often hours apart, and honours a request for 12 hours.
+# Waiting longer than this leaves the request filed rather than failing it.
+wait_seconds="${WAIT_SECONDS:-1200}"
 poll_seconds="${POLL_SECONDS:-30}"
 slug="$(printf '%s' "$repo" | tr '/' '-' | tr '[:upper:]' '[:lower:]')"
 
@@ -36,7 +38,7 @@ request="$(jq -n --arg ref "$default_branch" --arg workload "$workload" --arg jo
               + (if $input == null then {} else {input: $input} end))}' \
   | gh api -X POST "repos/$repo/deployments" --input - --jq .id)"
 [[ "$request" =~ ^[0-9]+$ ]]
-echo "Requested $workload/$job: deployment $request in $repo. Infra runs it within about 15 minutes."
+echo "Requested $workload/$job: deployment $request in $repo. Infra runs it on its next relay run (within 12 hours)."
 
 # Infra records the request as a deployment of its own before running it, carrying our request id.
 record() {
@@ -52,8 +54,10 @@ while :; do
     case "$state" in success|failure|error) break ;; esac
   fi
   if (( $(date +%s) - started > wait_seconds )); then
-    echo "No answer from infra within ${wait_seconds}s. Request $request stays valid for an hour." >&2
-    exit 1
+    msg="No answer from infra within ${wait_seconds}s. Request $request is filed and stays valid for 12 hours; dispatching infra's Relay jobs runs it at once. Its answer will be a $infra deployment in environment jobs/$slug."
+    echo "::warning title=Job request pending::$msg"
+    printf '## Job %s/%s (request %s): pending\n%s\n' "$workload" "$job" "$request" "$msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+    exit 0
   fi
   sleep "$poll_seconds"
 done
