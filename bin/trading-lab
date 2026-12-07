@@ -44,6 +44,28 @@ def okx_leaders(argv)
   puts JSON.pretty_generate(ZeroXDA::TradingLab::OkxLeadTraders.new.ranks(options))
 end
 
+# One-shot, read-only producer. No database, bot token or Telegram delivery.
+def weekly_digest(argv)
+  require_relative "../lib/zero_x_da/trading_lab/weekly_digest"
+  news_path = nil
+  ends_at = Time.now.utc
+  parser = OptionParser.new do |p|
+    p.banner = "Usage: trading-lab weekly-digest [--until ISO8601] [--news PATH] OKX_CODE..."
+    p.on("--until ISO8601") do |value|
+      raise ArgumentError, "--until needs a UTC offset" unless value.match?(/(?:Z|[+-]\d{2}:\d{2})\z/)
+      ends_at = Time.iso8601(value)
+    end
+    p.on("--news PATH") { |value| news_path = value }
+  end
+  parser.parse!(argv)
+  limit = 16 * 1024
+  raw = news_path && File.binread(news_path, limit + 1)
+  raise ArgumentError, "news file is too large" if raw && raw.bytesize > limit
+  lab = ZeroXDA::TradingLab
+  digest = lab::WeeklyDigest.new(leaders: lab::OkxLeadTraders.new)
+  puts JSON.pretty_generate(digest.call(codes: argv, ends_at: ends_at, news: raw ? JSON.parse(raw) : []))
+end
+
 # Applies pending research store migrations to TRADING_LAB_DATABASE_URL.
 def migrate(argv)
   raise ArgumentError, "unexpected arguments" unless argv.empty?
@@ -204,12 +226,13 @@ begin
   case command
   when "replay" then replay(ARGV)
   when "okx-leaders" then okx_leaders(ARGV)
+  when "weekly-digest" then weekly_digest(ARGV)
   when "migrate" then migrate(ARGV)
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
   when "watch-leaders" then watch_leaders(ARGV)
   when "screen-leaders" then screen_leaders(ARGV)
-  else raise ArgumentError, "expected replay PATH, okx-leaders, migrate, collect-okx, collect-telegram, watch-leaders or screen-leaders"
+  else raise ArgumentError, "expected replay PATH, okx-leaders, weekly-digest, migrate, collect-okx, collect-telegram, watch-leaders or screen-leaders"
   end
 rescue ArgumentError, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT => error
   warn "#{command || 'trading-lab'} error: #{error.message}"

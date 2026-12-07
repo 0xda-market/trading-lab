@@ -76,7 +76,7 @@ module ZeroXDA
       end
 
       # Exhaustion refers only to the public API, not to all of the trader’s activity.
-      def position_history(unique_code, max_pages: MAX_POSITION_PAGES)
+      def position_history(unique_code, max_pages: MAX_POSITION_PAGES, include_realized: false)
         raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
         raise ArgumentError, "max_pages must be 1..#{MAX_POSITION_PAGES}" unless max_pages.is_a?(Integer) && (1..MAX_POSITION_PAGES).cover?(max_pages)
         rows = []
@@ -114,7 +114,9 @@ module ZeroXDA
               field(row, "openTime", /\A\d{13}\z/)
               excluded_without_close_time += 1
             else
-              closes << close(row, id)
+              close_row = close(row, id)
+              close_row["pnl_usdt"] = row["ccy"] == "USDT" ? optional_decimal(row, "pnl") : nil if include_realized
+              closes << close_row
               # A close OKX reports without its average price confirms the close but cannot be
               # priced: it is kept as a close and left out of the priced positions.
               if row["closeAvgPx"] == ""

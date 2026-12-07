@@ -95,6 +95,14 @@ class OkxPositionsTest < Minitest::Test
     end
   end
 
+  def test_realized_only_when_requested_and_in_usdt
+    entries = [row(1, pnl: "-1.20"), row(2, pnl: "", closeAvgPx: ""), row(3, ccy: "BTC")]
+    api, = client([entries, entries])
+    assert api.position_history(CODE).fetch("closes").none? { |item| item.key?("pnl_usdt") }
+    actual = api.position_history(CODE, max_pages: 1, include_realized: true)
+    assert_equal ["-1.2", nil, nil], actual.fetch("closes").map { |item| item.fetch("pnl_usdt") }
+  end
+
   def test_open_rows_do_not_shorten_pagination_or_hide_conflicts
     full = (101..200).map { |id| row(id) }
     full[0] = row(101, closeTime: "")
