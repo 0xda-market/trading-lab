@@ -1,0 +1,115 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+
+# Builds the weekly digest from public OKX data, renders it with the pinned Prism Hub and Porter, and
+# asks infra to deliver it through Market Bot. Holds no Telegram or server credential: the rendered
+# delivery intent is filed as a job request in this repository, and infra runs the job that Market
+# Bot's contract declares (infra docs/producer-jobs.md). Market Bot keeps receipts, so a repeat of
+# the same digest reaches nobody twice. Manual for now; a schedule can call the same steps later.
+name: Send weekly digest
+
+on:
+  workflow_dispatch:
+    inputs:
+      audience:
+        description: Who receives it (admins for a test, brokers for everyone it is meant for)
+        required: true
+        type: choice
+        options: [admins, brokers]
+        default: admins
+      until:
+        description: End of the 7-day window, ISO 8601 with a UTC offset (default now)
+        required: false
+        type: string
+      wait_minutes:
+        description: How long to wait for infra's answer before leaving the request filed (0-30)
+        required: false
+        type: string
+        default: '20'
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: send-weekly-digest
+  cancel-in-progress: false
+
+env:
+  # Prism Hub source that renders the digest; its Dockerfile pins the Porter it renders with.
+  PRISM_HUB_REV: fec93bcf667b8fb2680924b595fb6ad20d572fa1
+
+jobs:
+  send:
+    name: Build, render and request delivery
+    # Infra honours only requests made from the default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3.11'
+          bundler-cache: true
+
+      - name: Check out Prism Hub
+        uses: actions/checkout@v4
+        with:
+          repository: aiaiaiai-org/prism-hub
+          ref: ${{ env.PRISM_HUB_REV }}
+          path: .prism/hub
+          persist-credentials: false
+
+      - name: Resolve the Porter that Hub pins
+        id: porter
+        run: |
+          set -Eeuo pipefail
+          rev="$(sed -n 's/^ARG PRISM_PORTER_REV=\([0-9a-f]\{40\}\)$/\1/p' .prism/hub/Dockerfile)"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Prism Porter
+        uses: actions/checkout@v4
+        with:
+          repository: aiaiaiai-org/prism-porter
+          ref: ${{ steps.porter.outputs.rev }}
+          path: .prism/porter
+          persist-credentials: false
+
+      - name: Build the digest from public OKX data
+        env:
+          UNTIL: ${{ inputs.until }}
+        run: |
+          set -Eeuo pipefail
+          args=()
+          if [[ -n "$UNTIL" ]]; then args+=(--until "$UNTIL"); fi
+          bundle exec bin/trading-lab weekly-digest "${args[@]}" > "$RUNNER_TEMP/digest.json"
+
+      - name: Render it with Prism Hub and Porter
+        run: |
+          set -Eeuo pipefail
+          export PRISM_PORTER_COMMAND_JSON="$(jq -cn --arg dir "$GITHUB_WORKSPACE/.prism/porter" '["ruby", "-I\($dir)/lib", "\($dir)/bin/prism-porter"]')"
+          ruby .prism/hub/bin/prism-hub-preview-trading-digest --workspace market --channel weekly-digest-preview \
+            < "$RUNNER_TEMP/digest.json" > "$RUNNER_TEMP/intent.json"
+          {
+            echo "## Rendered digest"
+            echo '~~~text'
+            jq -r '.chunks[].text' "$RUNNER_TEMP/intent.json"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Ask infra to deliver it through Market Bot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIENCE: ${{ inputs.audience }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$WAIT_MINUTES" =~ ^[0-9]{1,2}$ ]] && (( WAIT_MINUTES <= 30 ))
+          export WAIT_SECONDS=$(( WAIT_MINUTES * 60 ))
+          scripts/request-job.sh market-bot-production weekly-digest \
+            "$(jq -cn --arg audience "$AUDIENCE" '{audience: $audience}')" "$RUNNER_TEMP/intent.json"
