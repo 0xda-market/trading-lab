@@ -213,7 +213,7 @@ class LeadWatchNotificationsTest < Minitest::Test
       2.times { |index| observe([], @now - 30 + index) }
       assert @watch.confirm_close(CODE, { "sub_position_id" => "7", "closed_at" => (@now - 29).iso8601, "close_price" => "103" }, @now - 20)
       closes = Lab::PrismWatch.new(@store).pending(limit: 10, schema: 2).select { |row| row.dig("artifact", "artifact_kind") == Lab::PrismWatch::CLOSE_KIND }
-      assert_equal({ ALICE => openings[ALICE].to_s, BOB => openings[BOB].to_s }, closes.to_h { |row| [row.fetch("owner_ref"), row.fetch("opening_notification_id")] },
+      assert_equal({ ALICE => openings[ALICE], BOB => openings[BOB] }, closes.to_h { |row| [row.fetch("owner_ref"), row.fetch("opening_notification_id")] },
                    "each owner's close names the opening that owner was told about")
       refute_equal openings[ALICE], openings[BOB]
       closed = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.fetch("data")
@@ -614,9 +614,9 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal [200, first], call(app, "PUT", path, body: decision)
       assert_equal 409, call(app, "PUT", path, body: JSON.generate(decision: "observe", reason: "Changed")).first
       assert_empty call(app, "GET", journal, owner: BOB).last.dig("data", "decisions")
-      assert_equal [id, "skip", "BTC-USDT-SWAP"], call(app, "GET", journal).last.dig("data", "decisions", 0).values_at("notification_id", "decision", "instrument")
+      assert_equal [id.to_s, "skip", "BTC-USDT-SWAP"], call(app, "GET", journal).last.dig("data", "decisions", 0).values_at("notification_id", "decision", "instrument")
 
-      @notes.acknowledge([{ "id" => Integer(id, 10), "outcome" => "sent" }])
+      @notes.acknowledge([{ "id" => id, "outcome" => "sent" }])
       assert_empty call(app, "GET", feed).last.dig("data", "notifications")
       assert_equal ["suggestion"], call(app, "GET", "/v1/watch/notifications").last.dig("data", "notifications").map { |note| note.fetch("kind") }
     end
@@ -643,7 +643,7 @@ class LeadWatchNotificationsTest < Minitest::Test
       notes = body.dig("data", "notifications")
       assert_equal [200, ["long"]], [status, notes.map { |item| item.dig("artifact", "payload", "side") }]
       assert_empty call(app, "GET", "/v1/watch/notifications", owner: nil).last.dig("data", "notifications")
-      ack = JSON.generate(acks: [{ id: Integer(notes.first["notification_id"], 10), outcome: "sent" }])
+      ack = JSON.generate(acks: [{ id: notes.first["notification_id"], outcome: "sent" }])
       assert_equal 422, call(app, "POST", "/v1/watch/notifications/acks", body: ack, owner: nil).first
       assert_equal [200, 1], call(app, "POST", "/v1/watch/prism-notifications/acks", body: ack, owner: nil).then { |s, b| [s, b.dig("data", "recorded")] }
       assert_equal [], call(app, "GET", "/v1/watch/notifications", owner: nil).last.dig("data", "notifications")
