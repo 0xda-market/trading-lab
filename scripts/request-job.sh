@@ -14,7 +14,7 @@ set -Eeuo pipefail
 
 workload="${1:?workload}"
 job="${2:?job}"
-arguments="${3:?arguments json, {} for none}"
+arguments="${3:?arguments JSON object}"
 input_path="${4:-}"
 [[ "$workload" =~ ^[a-z0-9][a-z0-9-]*$ && "$job" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "bad workload or job name" >&2; exit 2; }
 jq -e 'type == "object"' <<<"$arguments" > /dev/null || { echo "arguments must be a JSON object" >&2; exit 2; }
