@@ -19,7 +19,7 @@ class WeeklyDigestTest < Minitest::Test
       CODES[4] => history([])
     }
     data = digest(histories).call(codes: CODES, ends_at: UNTIL)
-    assert_equal "trading-lab.weekly-digest.v1", data["schema"]
+    assert_equal "prism.trading-weekly-digest.v1", data["schema_version"]
     assert_equal %w[2026-12-07T00:00:00.000Z 2026-12-14T00:00:00.000Z], data["window"].values
     assert_equal [[CODES[1], "2.1", 1], [CODES[0], "2.0", 2]],
                  data["traders"].map { |row| row.values_at("unique_code", "pnl_usdt", "closed_count") }

@@ -395,7 +395,7 @@ Run once from Trading Lab without a database or Telegram credentials (replace th
 bundle exec ruby bin/trading-lab weekly-digest --until 2026-12-14T00:00:00Z --news path/to/reviewed-news.json 123456789012345678
 ```
 
-The CLI emits a `trading-lab.weekly-digest.v1` JSON artifact for a supplied cohort of up to ten traders.
+The CLI emits a `prism.trading-weekly-digest.v1` JSON artifact for a supplied cohort of up to ten traders.
 It ranks at most three positive realized results from OKX's **reported closed SWAP positions** over the preceding seven days, not the result of copying.
 It excludes candidates whose bounded history is incomplete, whose confirmed closes lack PnL, or whose upstream data is unavailable, and records why.
 This is not a global OKX ranking. A rate-limit failure aborts rather than manufacturing a successful preview.

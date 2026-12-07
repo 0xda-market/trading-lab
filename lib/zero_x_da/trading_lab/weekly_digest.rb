@@ -31,7 +31,7 @@ module ZeroXDA
         omitted = []
         observed = codes.filter_map { |code| trader(code, from, through, omitted) }
         rank = observed.sort_by { |row| [-BigDecimal(row.fetch("pnl_usdt")), row.fetch("unique_code")] }
-        { "schema" => "trading-lab.weekly-digest.v1", "window" => { "from" => from.iso8601(3), "to" => through.iso8601(3) },
+        { "schema_version" => "prism.trading-weekly-digest.v1", "window" => { "from" => from.iso8601(3), "to" => through.iso8601(3) },
           "source" => "okx_public_closed_swap_positions", "candidates" => codes.size,
           "traders" => rank.select { |row| BigDecimal(row.fetch("pnl_usdt")).positive? }.first(3),
           "omitted_traders" => omitted, "news" => sources }
