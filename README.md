@@ -407,6 +407,15 @@ manufacturing a successful preview.
 Optional `--news` is a reviewed JSON array of up to three objects with `title`, HTTPS `url`, and `published_at` (ISO 8601 with an offset, inside the same week).
 Omit the file to emit no news. This command never sends Telegram messages and does not enable scheduling.
 
+### Why did (or didn't) an alert happen
+
+`bundle exec ruby bin/trading-lab watch-report [--hours N]` prints counts only (no trader code, owner, instrument or
+price): the events the watcher recorded; every `opened` event run through the same freshness policy that decides
+whether it is announced, with its reasons (`fresh`, `late`, `first_read`, `blind_gap`, …) and the lag and gap in
+seconds; notifications queued per kind and what the consumer did with them; and how confirmed closes relate to
+announced openings (a close can be told about a position whose opening never was). The **Request watcher report**
+workflow runs it in the watcher's container through infra's Relay jobs and prints the answer.
+
 ### Sending it (manual)
 
 **Send weekly digest** (`.github/workflows/send-weekly-digest.yml`, dispatch only, default branch) builds the digest

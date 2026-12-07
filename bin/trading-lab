@@ -140,6 +140,22 @@ end
 # Read-only and long-running: watches the open positions of public OKX lead traders and records
 # openings and closes with the lag at which the lab saw them. It needs no key, copies nothing and
 # places no order.
+# Read-only counts of what the lead watcher did, for finding out why an alert did or did not happen.
+# Counts only, so the answer may be published; see LeadWatchReport.
+def watch_report(argv)
+  require_relative "../lib/zero_x_da/trading_lab/lead_watch_report"
+  lab = ZeroXDA::TradingLab
+  hours = 24
+  OptionParser.new do |p|
+    p.banner = "Usage: trading-lab watch-report [--hours N]"
+    p.on("--hours INTEGER", Integer, "window, #{lab::LeadWatchReport::MIN_HOURS}-#{lab::LeadWatchReport::MAX_HOURS} (default 24)") { |value| hours = value }
+  end.parse!(argv)
+  raise ArgumentError, "unexpected arguments" unless argv.empty?
+  store = lab::ResearchStore.from_env
+  raise ArgumentError, "#{lab::ResearchStore::URL_VARIABLE} is not set" unless store
+  puts JSON.generate(lab::LeadWatchReport.new(store).call(hours: hours))
+end
+
 def watch_leaders(argv)
   require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
   lab = ZeroXDA::TradingLab
@@ -231,8 +247,9 @@ begin
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
   when "watch-leaders" then watch_leaders(ARGV)
+  when "watch-report" then watch_report(ARGV)
   when "screen-leaders" then screen_leaders(ARGV)
-  else raise ArgumentError, "expected replay PATH, okx-leaders, weekly-digest, migrate, collect-okx, collect-telegram, watch-leaders or screen-leaders"
+  else raise ArgumentError, "expected replay PATH, okx-leaders, weekly-digest, migrate, collect-okx, collect-telegram, watch-leaders, watch-report or screen-leaders"
   end
 rescue ArgumentError, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT => error
   warn "#{command || 'trading-lab'} error: #{error.message}"

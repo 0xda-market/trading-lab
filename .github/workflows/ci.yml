@@ -57,6 +57,7 @@ jobs:
           bundle exec ruby -Itest test/telegram_signals_test.rb
           bundle exec ruby -Itest test/lead_watch_test.rb
           bundle exec ruby -Itest test/lead_watch_notifications_test.rb
+          bundle exec ruby -Itest test/lead_watch_report_test.rb
           bundle exec ruby -Itest test/lead_loss_streak_test.rb
           bundle exec ruby -Itest test/lead_trader_score_test.rb
           bundle exec ruby -Itest test/prism_feed_v2_test.rb
