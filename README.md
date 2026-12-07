@@ -386,3 +386,19 @@ Infra deploys `market-trading-lab-development` (private `http://market-trading-l
 - The envelope holds only `TRADING_LAB_SERVICE_TOKEN`, encrypted with `age` to `encryptionRecipient` in `aiaiaiai-org/infra` `contracts/servers/edge-prod-1.yaml`.
 - One-time setup: in the package settings, under *Manage Actions access*, give `aiaiaiai-org/infra` **Read**.
 - To rotate the token, change it in the `development` Environment and re-run Full CI for the `master` head.
+
+## Weekly trading digest preview
+
+Run once from Trading Lab without a database or Telegram credentials (replace the example code with an OKX trader code):
+
+```sh
+bundle exec ruby bin/trading-lab weekly-digest --until 2026-12-14T00:00:00Z --news path/to/reviewed-news.json 123456789012345678
+```
+
+The CLI emits a `trading-lab.weekly-digest.v1` JSON artifact for a supplied cohort of up to ten traders.
+It ranks at most three positive realized results from OKX's **reported closed SWAP positions** over the preceding seven days, not the result of copying.
+It excludes candidates whose bounded history is incomplete, whose confirmed closes lack PnL, or whose upstream data is unavailable, and records why.
+This is not a global OKX ranking. A rate-limit failure aborts rather than manufacturing a successful preview.
+
+Optional `--news` is a reviewed JSON array of up to three objects with `title`, HTTPS `url`, and `published_at` (ISO 8601 with an offset, inside the same week).
+Omit the file to emit no news. This command never sends Telegram messages and does not enable scheduling.
