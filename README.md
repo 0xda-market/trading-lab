@@ -389,16 +389,20 @@ Infra deploys `market-trading-lab-development` (private `http://market-trading-l
 
 ## Weekly trading digest preview
 
-Run once from Trading Lab without a database or Telegram credentials (replace the example code with an OKX trader code):
+Run once from Trading Lab without a database or Telegram credentials:
 
 ```sh
-bundle exec ruby bin/trading-lab weekly-digest --until 2026-12-14T00:00:00Z --news path/to/reviewed-news.json 123456789012345678
+bundle exec ruby bin/trading-lab weekly-digest [--until 2026-12-14T00:00:00Z] [--news path/to/reviewed-news.json] [OKX_CODE...]
 ```
 
-The CLI emits a `prism.trading-weekly-digest.v1` JSON artifact for a supplied cohort of up to ten traders.
-It ranks at most three positive realized results from OKX's **reported closed SWAP positions** over the preceding seven days, not the result of copying.
-It excludes candidates whose bounded history is incomplete, whose confirmed closes lack PnL, or whose upstream data is unavailable, and records why.
-This is not a global OKX ranking. A rate-limit failure aborts rather than manufacturing a successful preview.
+The CLI emits a `prism.trading-weekly-digest.v2` JSON artifact. Without codes, the cohort is the top 20 of OKX's
+`pnl_ratio`, `pnl` and `overview` leaderboards, at most 50 traders; with codes, it is those traders.
+It ranks at most three traders by **OKX's own seven-day return** (`public-pnl`, not the result of copying), which does
+not depend on how much position history can be paged, and at most three by **positions closed** in the preceding seven
+days. A count from a history that was not read to its end (three pages of 100) is marked incomplete and shown as a lower
+bound. Some traders publish a return but hide their positions; they can still rank by return. A trader counts as
+unavailable only when OKX gives neither. This is not a global OKX ranking. A rate-limit failure aborts rather than
+manufacturing a successful preview.
 
 Optional `--news` is a reviewed JSON array of up to three objects with `title`, HTTPS `url`, and `published_at` (ISO 8601 with an offset, inside the same week).
 Omit the file to emit no news. This command never sends Telegram messages and does not enable scheduling.

@@ -27,6 +27,15 @@ class OkxPositionsTest < Minitest::Test
     [Lead.new(transport: transport, clock: -> { 0.0 }, sleeper: ->(_) {}, throttle: { lock: Mutex.new, last_request_at: nil }), requests]
   end
 
+  def test_seven_day_return_is_okx_latest_cumulative_value
+    days = [{ "beginTs" => "1765036800000", "pnl" => "10.5", "pnlRatio" => "0.21" },
+            { "beginTs" => "1764950400000", "pnl" => "4", "pnlRatio" => "0.08" }]
+    api, requests = client([days])
+    assert_equal({ "pnl" => "10.5", "pnl_ratio" => "0.21", "as_of" => "2025-12-06T16:00:00.000Z" }, api.seven_day_return(CODE))
+    assert_equal({ "instType" => "SWAP", "uniqueCode" => CODE, "lastDays" => "1" }, requests.first)
+    assert_nil client([[]]).first.seven_day_return(CODE)
+  end
+
   def test_normalizes_and_sorts_oldest_first
     api, requests = client([[row(2, opened: "1697698049000"), row(1, posSide: "net", subPos: "-3", lever: "3E+1")]])
     positions = api.positions(CODE)

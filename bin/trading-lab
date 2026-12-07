@@ -50,7 +50,7 @@ def weekly_digest(argv)
   news_path = nil
   ends_at = Time.now.utc
   parser = OptionParser.new do |p|
-    p.banner = "Usage: trading-lab weekly-digest [--until ISO8601] [--news PATH] OKX_CODE..."
+    p.banner = "Usage: trading-lab weekly-digest [--until ISO8601] [--news PATH] [OKX_CODE...]"
     p.on("--until ISO8601") do |value|
       raise ArgumentError, "--until needs a UTC offset" unless value.match?(/(?:Z|[+-]\d{2}:\d{2})\z/)
       ends_at = Time.iso8601(value)

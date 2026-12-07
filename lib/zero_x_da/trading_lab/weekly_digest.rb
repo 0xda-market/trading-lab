@@ -9,10 +9,15 @@ require_relative "okx_lead_traders"
 
 module ZeroXDA
   module TradingLab
-    # Read-only preview artifact. Rank only the supplied cohort and only documented
-    # realized results in a complete first page of the public candidate's history.
+    # Read-only preview artifact (prism.trading-weekly-digest.v2). The cohort comes from OKX's
+    # leaderboards unless codes are given. The best are ranked by OKX's own seven-day return,
+    # which does not depend on how much history can be paged; the most active by positions
+    # closed in the window, counted as a lower bound when the public history was not read to its end.
     class WeeklyDigest
-      MAX_TRADERS = 10
+      MAX_COHORT = 50
+      LEADERBOARD_SORTS = %w[pnl_ratio pnl overview].freeze
+      LEADERBOARD_LIMIT = 20
+      SHOWN = 3
       MAX_NEWS = 3
       WEEK = 7 * 86_400
 
@@ -20,47 +25,79 @@ module ZeroXDA
         @leaders = leaders
       end
 
-      def call(codes:, ends_at:, news: [])
-        unless (1..MAX_TRADERS).cover?(codes.size) && codes.uniq == codes &&
-               codes.all? { |code| code.is_a?(String) && OkxLeadTraders::UNIQUE_CODE.match?(code) }
-          raise ArgumentError, "expected 1..#{MAX_TRADERS} distinct OKX trader codes"
-        end
+      def call(ends_at:, codes: nil, news: [])
+        codes = codes.nil? || codes.empty? ? leaderboard_cohort : validated(codes)
         through = ends_at.getutc
         from = through - WEEK
         sources = news_items(news, from, through)
-        omitted = []
-        observed = codes.filter_map { |code| trader(code, from, through, omitted) }
-        rank = observed.sort_by { |row| [-BigDecimal(row.fetch("pnl_usdt")), row.fetch("unique_code")] }
-        { "schema_version" => "prism.trading-weekly-digest.v1", "window" => { "from" => from.iso8601(3), "to" => through.iso8601(3) },
-          "source" => "okx_public_closed_swap_positions", "candidates" => codes.size,
-          "traders" => rank.select { |row| BigDecimal(row.fetch("pnl_usdt")).positive? }.first(3),
-          "omitted_traders" => omitted, "news" => sources }
+        readings = codes.map { |code| reading(code, from, through) }
+        { "schema_version" => "prism.trading-weekly-digest.v2", "source" => "okx_public_lead_traders",
+          "window" => { "from" => from.iso8601(3), "to" => through.iso8601(3) },
+          "cohort" => codes.size, "unavailable" => readings.count { |row| unavailable?(row) },
+          "best" => best(readings), "active" => active(readings), "news" => sources }
       end
 
       private
 
-      def trader(code, from, through, omitted)
-        history = @leaders.position_history(code, max_pages: 1, include_realized: true)
-        unless history.fetch("coverage").fetch("pagination") == "exhausted"
-          omitted << { "unique_code" => code, "reason" => "partial_history" }
-          return
+      def leaderboard_cohort
+        codes = LEADERBOARD_SORTS.flat_map do |sort|
+          @leaders.ranks("sort" => sort, "limit" => LEADERBOARD_LIMIT.to_s).fetch("traders").map { |row| row.fetch("unique_code") }
         end
-        closed = history.fetch("closes").select do |row|
-          (from.to_r * 1000) <= row.fetch("closed_at_ms") && row.fetch("closed_at_ms") < (through.to_r * 1000)
-        end
-        if closed.any? { |row| row["pnl_usdt"].nil? }
-          omitted << { "unique_code" => code, "reason" => "missing_pnl" }
-          return
-        end
-        return if closed.empty?
+        codes.uniq.first(MAX_COHORT)
+      end
 
-        { "unique_code" => code, "closed_count" => closed.size,
-          "pnl_usdt" => closed.sum { |row| BigDecimal(row.fetch("pnl_usdt")) }.to_s("F") }
+      def validated(codes)
+        unless (1..MAX_COHORT).cover?(codes.size) && codes.uniq == codes &&
+               codes.all? { |code| code.is_a?(String) && OkxLeadTraders::UNIQUE_CODE.match?(code) }
+          raise ArgumentError, "expected 1..#{MAX_COHORT} distinct OKX trader codes"
+        end
+        codes
+      end
+
+      # Each part is nil when OKX gave none: some traders publish a return but hide their positions.
+      # A rate limit aborts the whole issue.
+      def reading(code, from, through)
+        { "code" => code, "return" => seven_day_return(code, through) }.merge(closes(code, from, through))
+      end
+
+      def unavailable?(reading)
+        reading["return"].nil? && reading["closed"].nil?
+      end
+
+      def seven_day_return(code, through)
+        result = @leaders.seven_day_return(code)
+        result if result && Time.iso8601(result.fetch("as_of")) <= through
       rescue OkxLeadTraders::RateLimited
         raise
       rescue OkxLeadTraders::Error
-        omitted << { "unique_code" => code, "reason" => "upstream_unavailable" }
         nil
+      end
+
+      def closes(code, from, through)
+        history = @leaders.position_history(code, max_pages: OkxLeadTraders::MAX_POSITION_PAGES)
+        closed = history.fetch("closes").count do |row|
+          (from.to_r * 1000) <= row.fetch("closed_at_ms") && row.fetch("closed_at_ms") < (through.to_r * 1000)
+        end
+        { "closed" => closed, "complete" => history.fetch("coverage").fetch("pagination") == "exhausted" }
+      rescue OkxLeadTraders::RateLimited
+        raise
+      rescue OkxLeadTraders::Error
+        { "closed" => nil }
+      end
+
+      def best(readings)
+        ranked = readings.select { |row| row["return"] && BigDecimal(row["return"].fetch("pnl_ratio")).positive? }
+        ranked.sort_by { |row| [-BigDecimal(row["return"].fetch("pnl_ratio")), row["code"]] }.first(SHOWN).map do |row|
+          { "unique_code" => row["code"], "pnl_ratio" => row["return"].fetch("pnl_ratio"),
+            "pnl_usdt" => row["return"].fetch("pnl"), "as_of" => row["return"].fetch("as_of") }
+        end
+      end
+
+      def active(readings)
+        ranked = readings.select { |row| row["closed"]&.positive? }
+        ranked.sort_by { |row| [-row["closed"], row["complete"] ? 0 : 1, row["code"]] }.first(SHOWN).map do |row|
+          { "unique_code" => row["code"], "closed_count" => row["closed"], "complete" => row["complete"] }
+        end
       end
 
       def news_items(news, from, through)

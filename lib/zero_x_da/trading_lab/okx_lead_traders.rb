@@ -228,6 +228,15 @@ module ZeroXDA
         { "unique_code" => code, "last_position" => last, "recent_results" => results, "windows" => ranges, "unavailable" => unavailable }
       end
 
+      # OKX's own cumulative PnL and return over its last seven days, as of its latest daily value; nil without one.
+      def seven_day_return(unique_code)
+        raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
+        window(unique_code.to_s, WINDOWS.fetch("7d"))
+      rescue Error => error
+        error.stage ||= "seven_day_return"
+        raise
+      end
+
       private
 
       # Cumulative PnL and return as of the latest day of one OKX window.
