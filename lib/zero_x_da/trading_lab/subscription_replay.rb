@@ -15,14 +15,16 @@ module ZeroXDA
         held = Hash.new(0)
         positions = {}
         closed = skipped = 0
+        skipped_reasons = Hash.new(0)
         last_close = nil
         fee = BigDecimal(LeadTraderScore::FEE_BPS.to_s) / 10_000
         events = trades.flat_map do |trade|
           entry = Time.parse(trade.fetch("entry_observed_at"))
           exit_at = Time.parse(trade.fetch("exit_observed_at"))
           next [] unless entry >= from && exit_at <= to && exit_at > entry
-          result = LeadTraderScore.outcome(trade, fee)["follower_return"]
-          [[entry, 1, trade, result], [exit_at, 0, trade, result]]
+          outcome = LeadTraderScore.outcome(trade, fee)
+          result = outcome["follower_return"]
+          [[entry, 1, trade, result, outcome["unmeasured_reason"]], [exit_at, 0, trade, result, nil]]
         end.sort_by { |at, kind, trade, _| [at, kind, trade.fetch("sub_position_id")] }
 
         cursor = 0
@@ -34,7 +36,7 @@ module ZeroXDA
         (offsets + [minutes / 2] + offsets.reverse.map { |offset| minutes - offset }).map do |offset|
           at = from + offset * 60
           while cursor < events.size && events[cursor][0] <= at
-            _, kind, trade, result = events[cursor]
+            _, kind, trade, result, reason = events[cursor]
             id = trade.fetch("sub_position_id")
             instrument = trade.fetch("instrument")
             if kind == 1
@@ -44,6 +46,7 @@ module ZeroXDA
                 held[instrument] += stake
               else
                 skipped += 1
+                skipped_reasons[reason || "insufficient_cash"] += 1
               end
             elsif positions.delete(id)
               pnl = stake * [BigDecimal(result), -1].max
@@ -57,7 +60,7 @@ module ZeroXDA
           end
           { "at" => at.utc.iso8601, "cash" => cash.round(8).to_s("F"),
             "allocated" => held.transform_values { |n| n.round(8).to_s("F") },
-            "last_close" => last_close, "closed" => closed, "skipped" => skipped }
+            "last_close" => last_close, "closed" => closed, "skipped" => skipped, "skipped_reasons" => skipped_reasons.dup }
         end
       end
     end
