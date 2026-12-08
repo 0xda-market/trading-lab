@@ -124,6 +124,48 @@ class PrismFeedV2Test < Minitest::Test
     body.dig("data", "notifications")
   end
 
+  AVATAR = "https://static.okx.com/cdn/okex/users/headimages/20261205/a7c73d48".freeze
+
+  def kept_profile(nickname: "OKX Nick", avatar: AVATAR)
+    @store.with do |db|
+      db.exec_params("INSERT INTO trading_lab.trader_profiles (unique_code, nickname, avatar_url, seen_at) VALUES ($1, $2, $3, now())", [CODE, nickname, avatar])
+    end
+  end
+
+  def named(kind)
+    feed.select { |item| item.dig("artifact", "artifact_kind") == kind && item["owner_ref"] == ALICE }.map { |item| item.dig("artifact", "payload") }
+  end
+
+  def test_every_card_names_the_trader_by_the_owners_label_and_carries_the_okx_picture
+    with_database do
+      kept_profile
+      run_trade(base: Time.now.utc - 100)
+      payloads = named("trading.lead-opening") + named("trading.lead-close")
+      refute_empty payloads
+      payloads.each { |payload| assert_equal ["Trader", AVATAR], payload.values_at("trader_name", "trader_avatar") }
+    end
+  end
+
+  def test_a_label_that_is_only_the_code_gives_way_to_the_okx_nickname
+    with_database do
+      kept_profile
+      @store.with { |db| db.exec_params("UPDATE trading_lab.lead_watch_subscriptions SET label = $1", [CODE]) }
+      run_trade(base: Time.now.utc - 100)
+      assert_equal ["OKX Nick"], (named("trading.lead-opening") + named("trading.lead-close")).map { |payload| payload["trader_name"] }.uniq
+    end
+  end
+
+  def test_a_trader_nobody_has_named_adds_nothing_to_the_card
+    with_database do
+      @store.with { |db| db.exec_params("UPDATE trading_lab.lead_watch_subscriptions SET label = $1", [CODE]) }
+      run_trade(base: Time.now.utc - 100)
+      (named("trading.lead-opening") + named("trading.lead-close")).each do |payload|
+        refute payload.key?("trader_name")
+        refute payload.key?("trader_avatar")
+      end
+    end
+  end
+
   def test_the_opening_carries_the_stake_the_quote_at_the_signal_and_the_slippage_against_the_traders_entry
     with_database do
       run_trade(base: Time.now.utc - 100)

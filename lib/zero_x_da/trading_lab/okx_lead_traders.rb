@@ -38,6 +38,8 @@ module ZeroXDA
       MIN_LEAD_DAYS = { 7 => "1", 30 => "2", 90 => "3", 180 => "4" }.freeze
       OPTIONS = %w[sort state min_lead_days min_assets max_assets min_aum max_aum data_version page limit].freeze
       UNIQUE_CODE = /\A(?:[0-9A-Za-z]{16}|[0-9]{18})\z/
+      # The trader's picture is shown only from OKX's own image host; anything else is dropped, not refused.
+      AVATAR_URL = %r{\Ahttps://static\.okx\.com/[A-Za-z0-9/_.-]{1,200}\z}
       # The documented limit is per IP, so instances share one throttle by default.
       SHARED_THROTTLE = { lock: Mutex.new, last_request_at: nil }
 
@@ -435,6 +437,7 @@ module ZeroXDA
         {
           "unique_code" => field(rank, "uniqueCode", UNIQUE_CODE),
           "nickname" => rank["nickName"].to_s,
+          "avatar_url" => AVATAR_URL.match?(rank["portLink"].to_s) ? rank["portLink"] : nil,
           "margin_currency" => field(rank, "ccy", /\A[A-Z0-9]{2,10}\z/),
           "lead_days" => count(rank, "leadDays"),
           "pnl_90d" => decimal(rank, "pnl"),

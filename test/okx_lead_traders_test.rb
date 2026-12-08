@@ -40,7 +40,15 @@ class OkxLeadTradersTest < Minitest::Test
     assert_equal [{ "begin_at" => "2023-11-28T16:00:00.000Z", "pnl_ratio" => "1.6744" },
                   { "begin_at" => "2023-11-23T16:00:00.000Z", "pnl_ratio" => "1.649" }], trader["daily_pnl_ratios"]
     refute trader.key?("portLink")
+    assert_equal "https://static.okx.com/cdn/okex/users/headimages/20230624/f49a683aaf5949ea88b01bbc771fb9fc", trader["avatar_url"]
     refute trader.key?("portrait_link")
+  end
+
+  def test_a_picture_from_any_other_host_is_dropped_not_kept
+    rank = JSON.parse(File.read(File.expand_path("fixtures/okx_public_lead_traders.json", __dir__))).dig("data", 0, "ranks", 0)
+    ["http://static.okx.com/a", "https://evil.example.com/a", "https://static.okx.com/a b", "", nil].each do |bad|
+      assert_nil client.send(:trader, rank.merge("portLink" => bad))["avatar_url"], bad.inspect
+    end
   end
 
   def test_maps_options_to_public_query_without_credentials

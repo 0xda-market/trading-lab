@@ -133,12 +133,21 @@ module ZeroXDA
         id = notification.fetch("id")
         case notification.fetch("kind")
         when "opened"
-          { "artifact_id" => "trading-lab-lead-opening-#{id}", "artifact_kind" => KIND, "payload" => opening_v2(notification, record) }
+          { "artifact_id" => "trading-lab-lead-opening-#{id}", "artifact_kind" => KIND, "payload" => opening_v2(notification, record).merge(profile(notification)) }
         when "closed"
-          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => notification.fetch("payload") }
+          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => notification.fetch("payload").merge(profile(notification)) }
         else
-          { "artifact_id" => "trading-lab-lead-loss-streak-#{id}", "artifact_kind" => STREAK_KIND, "payload" => streak_v2(notification, record) }
+          { "artifact_id" => "trading-lab-lead-loss-streak-#{id}", "artifact_kind" => STREAK_KIND, "payload" => streak_v2(notification, record).merge(profile(notification)) }
         end
+      end
+
+      # How the card names the trader: what the owner called them, else the OKX nickname; and OKX's picture.
+      # A subscription label that is only the code says nothing, so it does not count. Nothing known adds nothing.
+      def profile(notification)
+        label = notification["label"].to_s.strip
+        label = nil if label.empty? || label == notification.fetch("unique_code")
+        name = (label || notification["trader_nickname"]).to_s.strip
+        { "trader_name" => name.empty? ? nil : name[0, 64], "trader_avatar" => notification["trader_avatar"] }.compact
       end
 
       # The stake as OKX shows it, and the price a person acting on the news could have had: the

@@ -169,7 +169,7 @@ module ZeroXDA
 
       def screen(trader)
         code = trader.fetch("unique_code")
-        base = { "unique_code" => code, "nickname" => trader["nickname"].to_s[0, 64], "rank" => nil }
+        base = { "unique_code" => code, "nickname" => trader["nickname"].to_s[0, 64], "avatar_url" => trader["avatar_url"], "rank" => nil }
         leaderboard = trader.slice("pnl_ratio_90d", "win_ratio", "aum", "lead_days")
         passed, reason, score, metrics = self.class.judge(*replay(code))
         @log.call("lead screener: #{code} #{passed ? 'PASSED' : reason} earlier=#{metrics.dig('selection', 'follower_return')} " \
