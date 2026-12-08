@@ -106,6 +106,31 @@ class LeadWatchNotificationsTest < Minitest::Test
     @watch.observe(code, positions, at, complete: true, misses: @misses[code])
   end
 
+  def test_subscription_replay_uses_only_the_owners_complete_days_of_observation
+    with_database do
+      finish = Time.now.utc - 60
+      @now = finish - 15 * 86400
+      @notes.subscribe(ALICE, CODE, "Trader")
+      observe([], finish - 14 * 86400)
+      observe([], finish)
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: @okx)
+      replay = lambda do |owner, days|
+        status, _, body = app.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/v1/watch/subscription-replay",
+                                   "HTTP_AUTHORIZATION" => "Bearer test-secret", "HTTP_X_TRADING_WATCH_OWNER" => owner,
+                                   "rack.input" => StringIO.new(JSON.generate(unique_code: CODE, budget: "100", days: days)))
+        [status, JSON.parse(body.join)]
+      end
+      assert_equal 404, replay.call(BOB, 14).first
+      assert_equal 422, replay.call(ALICE, 15).first
+      status, document = replay.call(ALICE, 14)
+      assert_equal 200, status
+      frames = document.fetch("data").fetch("frames")
+      assert_equal (finish - 14 * 86400).iso8601, frames.first.fetch("at")
+      assert_equal finish.iso8601, frames.last.fetch("at")
+      assert_equal ["100.0", 0, {}], frames.last.values_at("cash", "closed", "allocated")
+    end
+  end
+
   def test_position_watches_are_owner_scoped_and_survive_unfollowing_the_trader
     with_database do
       @notes.subscribe(ALICE, CODE, "Trader")

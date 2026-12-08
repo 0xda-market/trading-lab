@@ -7,6 +7,7 @@ require "time"
 require_relative "research_store"
 require_relative "lead_watch_notifications"
 require_relative "lead_trader_score"
+require_relative "subscription_replay"
 
 module ZeroXDA
   module TradingLab
@@ -175,6 +176,15 @@ module ZeroXDA
                           "ORDER BY first_seen_at, sub_position_id::numeric", [unique_code]).to_a]
         end
         { "unique_code" => unique_code }.merge(LeadTraderScore.score(trades)).merge("open_positions" => open)
+      end
+
+      def replay_frames(code, budget, from, to)
+        sql = TRADES_SQL.sub("ORDER BY s.exchange_closed_at",
+                             "AND o.observed_at >= $2 AND d.observed_at <= $3 ORDER BY s.exchange_closed_at")
+        rows = @store.with do |db|
+          db.exec_params(sql, [code, from.iso8601(6), to.iso8601(6)]).map { |row| trade(row) }
+        end
+        SubscriptionReplay.frames(rows, budget, from, to)
       end
 
       # The compact verdict of `unique_code` for a notification (see LeadTraderScore.summary).

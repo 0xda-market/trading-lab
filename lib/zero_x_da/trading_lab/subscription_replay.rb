@@ -1,0 +1,65 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+# frozen_string_literal: true
+
+require_relative "lead_trader_score"
+require "time"
+
+module ZeroXDA
+  module TradingLab
+    # Historical replay of confirmed round trips. Open allocations stay at cost until exit.
+    class SubscriptionReplay
+      def self.frames(trades, budget, from, to)
+        cash = BigDecimal(budget)
+        stake = cash / 10
+        held = Hash.new(0)
+        positions = {}
+        closed = skipped = 0
+        last_close = nil
+        fee = BigDecimal(LeadTraderScore::FEE_BPS.to_s) / 10_000
+        events = trades.flat_map do |trade|
+          entry = Time.parse(trade.fetch("entry_observed_at"))
+          exit_at = Time.parse(trade.fetch("exit_observed_at"))
+          next [] unless entry >= from && exit_at <= to && exit_at > entry
+          result = LeadTraderScore.outcome(trade, fee)["follower_return"]
+          [[entry, 1, trade, result], [exit_at, 0, trade, result]]
+        end.sort_by { |at, kind, trade, _| [at, kind, trade.fetch("sub_position_id")] }
+
+        cursor = 0
+        minutes = ((to - from) / 60).round
+        # Geometric steps on each side of the midpoint, down to individual minutes.
+        offsets = [0, 1, 2]
+        offsets << offsets.last * 3 while offsets.last * 3 < minutes / 2
+        offsets.pop if minutes / 2 - offsets.last < offsets.last - offsets[-2]
+        (offsets + [minutes / 2] + offsets.reverse.map { |offset| minutes - offset }).map do |offset|
+          at = from + offset * 60
+          while cursor < events.size && events[cursor][0] <= at
+            _, kind, trade, result = events[cursor]
+            id = trade.fetch("sub_position_id")
+            instrument = trade.fetch("instrument")
+            if kind == 1
+              if result && cash >= stake
+                cash -= stake
+                positions[id] = true
+                held[instrument] += stake
+              else
+                skipped += 1
+              end
+            elsif positions.delete(id)
+              pnl = stake * [BigDecimal(result), -1].max
+              cash += stake + pnl
+              last_close = { "instrument" => instrument, "pnl" => pnl.round(8).to_s("F") }
+              held[instrument] -= stake
+              held.delete(instrument) if held[instrument].zero?
+              closed += 1
+            end
+            cursor += 1
+          end
+          { "at" => at.utc.iso8601, "cash" => cash.round(8).to_s("F"),
+            "allocated" => held.transform_values { |n| n.round(8).to_s("F") },
+            "last_close" => last_close, "closed" => closed, "skipped" => skipped }
+        end
+      end
+    end
+  end
+end
