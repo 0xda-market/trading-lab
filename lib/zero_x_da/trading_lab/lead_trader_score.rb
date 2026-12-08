@@ -3,6 +3,7 @@
 # frozen_string_literal: true
 
 require "bigdecimal"
+require "time"
 
 module ZeroXDA
   module TradingLab
@@ -14,7 +15,10 @@ module ZeroXDA
     # the bid for a short) and leaves at the quote of the moment the lab saw the position gone, and
     # pays a taker fee on both sides. Returns are per trade, unlevered and on equal stakes, so a
     # trader's leverage never inflates them and they can be compared from one trader to the next.
-    # A trade without a fresh quote at either end is unmeasured; nothing is filled in.
+    # A trade without a fresh quote at either end is unmeasured; nothing is filled in. So is a trade
+    # the lab saw too late to act on: the quote is the lab's, so it stands for what a follower could
+    # have had only if the lab looked within MAX_LAG_SECONDS of OKX's own time for that end. A read
+    # taken days after the fact would otherwise score the price drift between two reads.
     #
     # The verdict is deliberately slow. A hit rate is judged by its 95% Wilson lower bound, not by
     # itself, so a lucky handful of trades cannot earn "rarely misses", and a trader the follower
@@ -22,6 +26,9 @@ module ZeroXDA
     module LeadTraderScore
       # OKX's base taker fee for perpetual swaps, per side.
       FEE_BPS = 5
+      # How long after OKX's open (or close) time the lab may have seen it for its quote to count,
+      # the same limit the opening policy applies.
+      MAX_LAG_SECONDS = 600
       MIN_TRADES = 20
       # The hit rate a trader's lower bound must reach to be called one who rarely misses.
       RARELY_MISSES = BigDecimal("0.6")
@@ -86,6 +93,8 @@ module ZeroXDA
                    direction * (BigDecimal(trade["close_price"]) / BigDecimal(trade["open_price"]) - 1)
                  end
         reason = if direction.nil? then "unknown_side"
+                 elsif late?(trade, "entry_observed_at", "exchange_opened_at") then "late_entry"
+                 elsif late?(trade, "exit_observed_at", "exchange_closed_at") then "late_exit"
                  elsif !usable?(trade["entry_quote"]) then "no_entry_quote"
                  elsif !usable?(trade["exit_quote"]) then "no_exit_quote"
                  end
@@ -105,6 +114,21 @@ module ZeroXDA
       end
 
       # Only a fresh quote is a price a follower could have had at that moment.
+      # A trade that carries the lab's observation time must also carry OKX's time for it, and the two
+      # must be close; one that carries no observation time (a bare price pair) is not judged.
+      def late?(trade, observed_key, exchange_key)
+        return false unless trade.key?(observed_key)
+        observed = parse_time(trade[observed_key])
+        exchanged = parse_time(trade[exchange_key])
+        observed.nil? || exchanged.nil? || observed - exchanged > MAX_LAG_SECONDS
+      end
+
+      def parse_time(value)
+        value && Time.parse(value.to_s)
+      rescue ArgumentError
+        nil
+      end
+
       def usable?(quote)
         quote.is_a?(Hash) && quote["status"] == "fresh" && positive?(quote["last"])
       end
