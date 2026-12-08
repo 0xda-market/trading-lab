@@ -26,6 +26,20 @@ class LeadTraderScoreTest < Minitest::Test
     { "side" => side, "open_price" => open, "close_price" => close, "entry_quote" => entry, "exit_quote" => exit }
   end
 
+  def test_subscription_replay_preserves_cash_and_clock_at_both_ends
+    row = trade.merge("sub_position_id" => "123", "instrument" => "BTC-USDT-SWAP",
+                      "entry_observed_at" => (T0 + 60).iso8601, "exit_observed_at" => (T0 + 120).iso8601)
+    frames = Lab::SubscriptionReplay.frames([row], "100", T0, T0 + 14 * 86400)
+    assert_equal ["100.0", "90.0", "100.99"], frames.first(3).map { |frame| frame.fetch("cash") }
+    assert_equal({ "BTC-USDT-SWAP" => "10.0" }, frames[1]["allocated"])
+    assert_equal [1, 0, {}], frames.last.values_at("closed", "skipped", "allocated")
+    steps = frames.map { |frame| Time.iso8601(frame.fetch("at")) }.each_cons(2).map { |a, b| b - a }
+    assert_equal [60, 60], steps.first(2)
+    assert_equal steps, steps.reverse
+    assert_equal steps.first(steps.size / 2).sort, steps.first(steps.size / 2)
+    assert_equal 14 * 86400, steps.sum
+  end
+
   # --- the score ------------------------------------------------------------------------------
 
   def test_a_follower_enters_at_the_quote_he_could_have_had_crosses_the_spread_and_pays_fees

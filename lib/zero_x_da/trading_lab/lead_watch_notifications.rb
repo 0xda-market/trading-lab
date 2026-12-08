@@ -133,8 +133,12 @@ module ZeroXDA
         @store.with do |db|
           db.exec_params(
             "SELECT s.unique_code, s.label, s.created_at, w.last_outcome, w.last_complete_read_at, w.open_positions, " \
+            "CASE WHEN t.baselined_at IS NULL OR w.last_complete_read_at IS NULL THEN 0 ELSE " \
+            "LEAST(90, GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (LEAST(w.last_complete_read_at, $2::timestamptz) - " \
+            "GREATEST(s.created_at, t.baselined_at))) / 86400))) END::integer AS replay_days, " \
             "round(EXTRACT(EPOCH FROM $2::timestamptz - w.last_complete_read_at)::numeric, 3) AS complete_read_age_seconds " \
             "FROM #{S}.lead_watch_subscriptions s LEFT JOIN #{S}.lead_watch_status w ON w.unique_code = s.unique_code " \
+            "LEFT JOIN #{S}.lead_watch_targets t ON t.unique_code = s.unique_code " \
             "WHERE s.owner_ref = $1 ORDER BY s.created_at, s.unique_code", [owner, @clock.call.iso8601(6)]
           ).to_a
         end

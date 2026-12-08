@@ -47,6 +47,7 @@ module ZeroXDA
       BANK_PATH = "/v1/paper/bank"
       POSITION_WATCHES_PATH = "/v1/watch/position-subscriptions"
       POSITION_WATCH_PATH = %r{\A/v1/watch/position-subscriptions/([0-9A-Za-z]{16}|[0-9]{18})/([0-9]{1,24})\z}
+      SUBSCRIPTION_REPLAY_PATH = "/v1/watch/subscription-replay"
       WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
@@ -101,7 +102,7 @@ module ZeroXDA
         cancelled = route.first == "DELETE" && FOCUS_PATH.match(route.last)&.then { |match| match[1] if match[2] == "accept" }
         opening_id = route.first == "GET" && OPENING_PATH.match(route.last)&.captures&.first
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
-        known = [["GET", POSITION_WATCHES_PATH], ["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
+        known = [["POST", SUBSCRIPTION_REPLAY_PATH], ["GET", POSITION_WATCHES_PATH], ["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
@@ -110,6 +111,7 @@ module ZeroXDA
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
+        return subscription_replay(env) if route.last == SUBSCRIPTION_REPLAY_PATH
         if cancelled
           data = watch_notifications_store.cancel_acceptance(env["HTTP_X_TRADING_WATCH_OWNER"], cancelled)
           return data ? reply(200, status: "ok", data: data) : reply(404, error: "opening_not_found")
@@ -370,6 +372,23 @@ module ZeroXDA
       end
 
       # How successful following a lead trader has been for the follower, from the lab's own record.
+      def subscription_replay(env)
+        raw = env.fetch("rack.input").read(MAX_QUERY_BYTES + 1)
+        return reply(413, error: "payload_too_large") if raw.bytesize > MAX_QUERY_BYTES
+        data = JSON.parse(raw)
+        valid = data.is_a?(Hash) && data.keys.sort == %w[budget days unique_code] &&
+                data["budget"].is_a?(String) && /\A\d{1,7}(?:\.\d{1,2})?\z/.match?(data["budget"]) &&
+                BigDecimal(data["budget"]).positive? && data["days"].is_a?(Integer) && (1..90).cover?(data["days"])
+        raise ArgumentError, "invalid replay settings" unless valid
+        code = data["unique_code"]
+        row = watch_notifications_store.subscriptions(env["HTTP_X_TRADING_WATCH_OWNER"]).find { |sub| sub["unique_code"] == code }
+        return reply(404, error: "subscription_not_found") unless row
+        return reply(422, error: "insufficient_history") if data["days"] > row.fetch("replay_days").to_i
+        to = [Time.parse(row.fetch("last_complete_read_at")), Time.now].min.utc
+        frames = LeadWatchStore.new(@store).replay_frames(code, data["budget"], to - data["days"] * 86400, to)
+        reply(200, status: "ok", data: { "frames" => frames })
+      end
+
       def trader_scorecard(code, raw_query)
         raise ResearchStore::Unavailable, "no store" unless @store
         raise ArgumentError, "no query parameters are accepted" unless raw_query.empty?
