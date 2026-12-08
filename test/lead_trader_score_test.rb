@@ -27,7 +27,7 @@ class LeadTraderScoreTest < Minitest::Test
   end
 
   def test_subscription_replay_preserves_cash_and_clock_at_both_ends
-    row = trade.merge("sub_position_id" => "123", "instrument" => "BTC-USDT-SWAP",
+    row = timed(entry_seen: T0 + 60, closed: T0 + 120, exit_seen: T0 + 120).merge("sub_position_id" => "123", "instrument" => "BTC-USDT-SWAP",
                       "entry_observed_at" => (T0 + 60).iso8601, "exit_observed_at" => (T0 + 120).iso8601)
     frames = Lab::SubscriptionReplay.frames([row], "100", T0, T0 + 14 * 86400)
     assert_equal ["100.0", "90.0", "100.99"], frames.first(3).map { |frame| frame.fetch("cash") }
