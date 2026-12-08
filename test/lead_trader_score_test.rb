@@ -50,6 +50,20 @@ class LeadTraderScoreTest < Minitest::Test
     assert_equal({ "no_entry_quote" => 2, "no_exit_quote" => 1, "unknown_side" => 1 }, result["unmeasured"])
   end
 
+  def timed(opened: T0, entry_seen: T0 + 330, closed: T0 + 3600, exit_seen: T0 + 3660, **rest)
+    trade(**rest).merge("exchange_opened_at" => opened.iso8601, "entry_observed_at" => entry_seen.iso8601,
+                        "exchange_closed_at" => closed.iso8601, "exit_observed_at" => exit_seen.iso8601)
+  end
+
+  def test_a_trade_the_lab_saw_too_late_to_act_on_is_unmeasured_not_scored_on_the_drift_between_reads
+    trades = [timed, timed(entry_seen: T0 + 86_400), timed(exit_seen: T0 + 3600 + 86_400),
+              timed(entry_seen: T0 + 600), timed(exit_seen: T0 + 3600 + 601),
+              timed.merge("exchange_opened_at" => nil), timed.merge("exchange_closed_at" => nil)]
+    result = Score.score(trades, min_trades: 1)
+    assert_equal [7, 2], result.values_at("trades_closed", "trades_measured")
+    assert_equal({ "late_entry" => 2, "late_exit" => 3 }, result["unmeasured"], "a missing OKX time cannot show the lab was timely")
+  end
+
   def test_few_trades_are_insufficient_data_however_good
     result = Score.score(Array.new(19) { trade })
     assert_equal ["insufficient_data", 19, "1.0"], [result["verdict"], result["follower"]["wins"], result["follower"]["hit_rate"]]
