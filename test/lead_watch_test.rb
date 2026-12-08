@@ -169,6 +169,30 @@ class LeadWatchTest < Minitest::Test
     yield
   end
 
+  def test_prism_page_commits_open_and_close_once_with_the_cursor
+    require_relative "../lib/zero_x_da/trading_lab/prism_position_feed"
+    with_database do
+      @store.with do |db|
+        db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions VALUES ($1,$2,'test',$3)", ["a" * 64, CODE, T0.iso8601])
+      end
+      reader = Lab::PrismPositionFeed.new(@store)
+      body = {"venue" => "OKX", "trader" => CODE, "position_id" => "1", "instrument" => "BTC-USDT-SWAP",
+              "observed_at" => (T0 + 2).iso8601, "previous_complete_at" => T0.iso8601, "opened_at_ms" => (T0.to_i + 1) * 1000,
+              "side" => "long", "size" => "1", "open_price" => "100"}
+      event = {"seq" => 1, "subject" => "okx/#{CODE}/1", "event" => "issued", "body" => body}
+      closed = event.merge("seq" => 2, "event" => "resolved", "body" => body.merge("closed_at_ms" => (T0.to_i + 5) * 1000,
+                           "close_price" => "101", "observed_at" => (T0 + 6).iso8601))
+      page = {"next_after" => 2, "more" => false, "events" => [event, closed]}
+      assert_raises(ArgumentError) { reader.consume(0, page.merge("events" => [event, event])) }
+      assert_empty @watch.events
+      2.times { reader.consume(0, page) }
+      assert_equal %w[opened closed], @watch.events.map { |e| e.fetch("kind") }
+      @store.with do |db|
+        assert_equal %w[opened closed], db.exec("SELECT kind FROM trading_lab.lead_watch_notifications ORDER BY id").column_values(0)
+      end
+    end
+  end
+
   def observe(positions, at, code: CODE, complete: true, misses: @misses ||= {})
     @watch.observe(code, positions, at, complete: complete, misses: misses)
   end
