@@ -483,6 +483,24 @@ class LeadScreenerTest < Minitest::Test
     end
   end
 
+  def test_a_screening_keeps_how_okx_shows_the_trader_and_a_newer_one_replaces_it
+    with_database do
+      a, b = codes(2)
+      picture = "https://static.okx.com/cdn/okex/users/headimages/1/abc"
+      screening = run_screening(a => 2, b => 1)
+      screening["results"].each { |item| item["avatar_url"] = item["unique_code"] == a ? picture : nil }
+      @screens.record(screening)
+      rows = @store.with { |db| db.exec("SELECT unique_code, nickname, avatar_url FROM trading_lab.trader_profiles ORDER BY unique_code").to_a }
+      assert_equal [[a, picture], [b, nil]].sort, rows.map { |row| row.values_at("unique_code", "avatar_url") }.sort
+      assert rows.all? { |row| row["nickname"] }
+      renamed = run_screening(a => 2)
+      renamed["results"].each { |item| item["nickname"] = "Renamed"; item["avatar_url"] = nil }
+      @screens.record(renamed)
+      now = @store.with { |db| db.exec_params("SELECT nickname, avatar_url FROM trading_lab.trader_profiles WHERE unique_code = $1", [a]).first }
+      assert_equal ["Renamed", nil], now.values_at("nickname", "avatar_url")
+    end
+  end
+
   class ScriptedOkx
     attr_reader :calls
 
