@@ -56,6 +56,7 @@ module ZeroXDA
       WATCH_TRADER_SUMMARY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/summary\z}
       WATCH_TRADER_ACTIVITY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/activity\z}
       WATCH_TRADER_SCORECARD_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/scorecard\z}
+      PRISM_TARGETS_PATH = "/v1/watch/prism-targets"
       PRISM_NOTIFICATIONS_PATH = "/v1/watch/prism-notifications"
       FOLLOW_BUDGET_PATH = "/v1/watch/budget"
       WATCH_JOURNAL_PATH = "/v1/watch/journal"
@@ -106,11 +107,12 @@ module ZeroXDA
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
-                 ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
+                 ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
+        return reply(200, status: "ok", data: { "traders" => watch_notifications_store.subscribed_traders }) if route.last == PRISM_TARGETS_PATH
         return subscription_replay(env) if route.last == SUBSCRIPTION_REPLAY_PATH
         if cancelled
           data = watch_notifications_store.cancel_acceptance(env["HTTP_X_TRADING_WATCH_OWNER"], cancelled)
