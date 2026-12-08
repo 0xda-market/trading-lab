@@ -112,7 +112,7 @@ module ZeroXDA
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
-        return reply(200, status: "ok", data: { "traders" => watch_notifications_store.subscribed_traders }) if route.last == PRISM_TARGETS_PATH
+        return reply(200, status: "ok", data: { "traders" => watch_notifications_store.subscribed_traders.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) }) if route.last == PRISM_TARGETS_PATH
         return subscription_replay(env) if route.last == SUBSCRIPTION_REPLAY_PATH
         if cancelled
           data = watch_notifications_store.cancel_acceptance(env["HTTP_X_TRADING_WATCH_OWNER"], cancelled)
