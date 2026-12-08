@@ -193,6 +193,17 @@ class LeadWatchTest < Minitest::Test
     end
   end
 
+  def test_prism_feed_retries_an_unreachable_hub_unless_run_once
+    require_relative "../lib/zero_x_da/trading_lab/prism_position_feed"
+    with_database do
+      reader = Lab::PrismPositionFeed.new(@store)
+      assert_raises(SystemCallError) { reader.run(url: "http://127.0.0.1:1/feed", token: "t", once: true, stop: -> { false }) }
+      calls = 0
+      reader.run(url: "http://127.0.0.1:1/feed", token: "t", once: false, pause: 0, stop: -> { (calls += 1) > 2 })
+      assert_operator calls, :>, 2
+    end
+  end
+
   def observe(positions, at, code: CODE, complete: true, misses: @misses ||= {})
     @watch.observe(code, positions, at, complete: complete, misses: misses)
   end

@@ -8,29 +8,38 @@ require_relative "lead_watch_store"
 module ZeroXDA
   module TradingLab
     class PrismPositionFeed < LeadWatchStore
-      def run(url:, token:, once:, stop:)
+      # A failed read is retried after `pause` seconds; with `once` it is raised.
+      TRANSIENT = [IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, JSON::ParserError, ResearchStore::Unavailable].freeze
+
+      def run(url:, token:, once:, stop:, pause: 5)
         uri = URI.parse(url)
         raise ArgumentError, "invalid Prism feed configuration" unless uri.is_a?(URI::HTTP) && uri.host && !uri.userinfo && !token.empty?
         until stop.call
-          after = @store.with { |db| db.exec("SELECT seq FROM #{S}.prism_position_cursor").first.fetch("seq").to_i }
-          request = Net::HTTP::Post.new(uri)
-          request["Authorization"] = "Bearer #{token}"
-          request["Content-Type"] = "application/json"
-          request.body = JSON.generate(after: after, limit: 10)
-          body = +""
-          Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: 15) do |http|
-            http.request(request) do |response|
-              raise IOError, "Prism position feed HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
-              response.read_body do |chunk|
-                raise IOError, "oversized position feed" if chunk.bytesize + body.bytesize > 1_048_576
-                body << chunk
+          begin
+            after = @store.with { |db| db.exec("SELECT seq FROM #{S}.prism_position_cursor").first.fetch("seq").to_i }
+            request = Net::HTTP::Post.new(uri)
+            request["Authorization"] = "Bearer #{token}"
+            request["Content-Type"] = "application/json"
+            request.body = JSON.generate(after: after, limit: 10)
+            body = +""
+            Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: 15) do |http|
+              http.request(request) do |response|
+                raise IOError, "Prism position feed HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+                response.read_body do |chunk|
+                  raise IOError, "oversized position feed" if chunk.bytesize + body.bytesize > 1_048_576
+                  body << chunk
+                end
               end
             end
+            page = JSON.parse(body)
+            consume(after, page)
+            break if once
+            sleep pause unless page.fetch("more")
+          rescue *TRANSIENT => error
+            raise if once
+            warn("prism position feed unavailable: #{error.class}")
+            sleep pause
           end
-          page = JSON.parse(body)
-          consume(after, page)
-          break if once
-          sleep 5 unless page.fetch("more")
         end
       end
 
