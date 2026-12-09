@@ -490,14 +490,14 @@ class LeadScreenerTest < Minitest::Test
       screening = run_screening(a => 2, b => 1)
       screening["results"].each { |item| item["avatar_url"] = item["unique_code"] == a ? picture : nil }
       @screens.record(screening)
-      rows = @store.with { |db| db.exec("SELECT unique_code, nickname, avatar_url FROM trading_lab.trader_profiles ORDER BY unique_code").to_a }
-      assert_equal [[a, picture], [b, nil]].sort, rows.map { |row| row.values_at("unique_code", "avatar_url") }.sort
-      assert rows.all? { |row| row["nickname"] }
+      traders = -> { @store.with { |db| Lab::Traders.dto(db, venue: "okx", codes: [a, b]) } }
+      assert_equal [picture, nil], [traders.call.fetch(a)["avatar"], traders.call.fetch(b)["avatar"]]
+      assert traders.call.values.all? { |trader| trader["name"] }
+      assert_equal [{ "venue" => "okx", "code" => a }], traders.call.fetch(a)["identities"]
       renamed = run_screening(a => 2)
       renamed["results"].each { |item| item["nickname"] = "Renamed"; item["avatar_url"] = nil }
       @screens.record(renamed)
-      now = @store.with { |db| db.exec_params("SELECT nickname, avatar_url FROM trading_lab.trader_profiles WHERE unique_code = $1", [a]).first }
-      assert_equal ["Renamed", nil], now.values_at("nickname", "avatar_url")
+      assert_equal ["Renamed", nil], traders.call.fetch(a).values_at("name", "avatar"), "OKX's newer fact replaces its older one"
     end
   end
 

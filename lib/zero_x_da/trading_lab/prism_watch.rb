@@ -6,6 +6,7 @@ require "time"
 require "bigdecimal"
 require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
+require_relative "traders"
 
 module ZeroXDA
   module TradingLab
@@ -34,10 +35,11 @@ module ZeroXDA
         notifications = LeadWatchNotifications.new(@store).pending(limit: limit, kinds: LeadWatchNotifications::PRISM_KINDS, wait_for_quote: true)
         records = {}
         marks = close_version == 2 ? delivery_marks(notifications.filter_map { |notification| notification["opening_id"] }) : nil
+        traders = @store.with { |db| Traders.dto(db, venue: "okx", codes: notifications.map { |notification| notification.fetch("unique_code") }) }
         notifications.map do |notification|
           code = notification.fetch("unique_code")
           record = (records[code] ||= LeadWatchStore.new(@store).record_summary(code))
-          envelope(notification, artifact_v2(notification, record, marks))
+          envelope(notification, artifact_v2(notification.merge("trader" => traders[code]), record, marks))
         end
       end
 
@@ -142,13 +144,12 @@ module ZeroXDA
         end
       end
 
-      # How the card names the trader: what the owner called them, else the OKX nickname; and OKX's picture.
-      # A subscription label that is only the code says nothing, so it does not count. Nothing known adds nothing.
+      # Who the card is about: the lab's trader entity, and the name this owner gave the trader. A
+      # subscription label that is only the code says nothing, so it is not passed on.
       def profile(notification)
         label = notification["label"].to_s.strip
         label = nil if label.empty? || label == notification.fetch("unique_code")
-        name = (label || notification["trader_nickname"]).to_s.strip
-        { "trader_name" => name.empty? ? nil : name[0, 64], "trader_avatar" => notification["trader_avatar"] }.compact
+        { "trader" => notification["trader"], "owner_label" => label && label[0, 64] }
       end
 
       # The stake as OKX shows it, and the price a person acting on the news could have had: the

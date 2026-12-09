@@ -147,10 +147,13 @@ class PaperBankTest < Minitest::Test
       assert_equal %w[3], result["recent_closes"].map { |item| item["sub_position_id"] }
       # The screening that chose the trader also stored the name OKX showed for him.
       assert_equal [CHOSEN, "x"], result["by_trader"].first.values_at("unique_code", "nickname")
-      @store.with { |db| db.exec_params("UPDATE trading_lab.trader_profiles SET nickname = 'Decisive-MFI-Herb' WHERE unique_code = $1", [CHOSEN]) }
-      assert_equal "Decisive-MFI-Herb", Lab::PaperBankStore.new(@store).bank("test")["by_trader"].first["nickname"]
-      @store.with { |db| db.exec_params("DELETE FROM trading_lab.trader_profiles WHERE unique_code = $1", [CHOSEN]) }
-      refute Lab::PaperBankStore.new(@store).bank("test")["by_trader"].first.key?("nickname")
+      @store.with { |db| db.exec("UPDATE trading_lab.trader_facts SET name = 'Decisive-MFI-Herb'") }
+      ledger = Lab::PaperBankStore.new(@store).bank("test")["by_trader"].first
+      assert_equal ["Decisive-MFI-Herb", "Decisive-MFI-Herb"], [ledger["nickname"], ledger.dig("trader", "name")]
+      @store.with { |db| db.exec("DELETE FROM trading_lab.trader_facts") }
+      ledger = Lab::PaperBankStore.new(@store).bank("test")["by_trader"].first
+      refute ledger.key?("nickname")
+      assert_equal [nil, [{ "venue" => "okx", "code" => CHOSEN }]], ledger["trader"].values_at("name", "identities")
       assert_nil Lab::PaperBankStore.new(@store).bank("nope")
       screened = Lab::PaperBankStore.new(@store).bank
       assert_equal ["screened", "1000.0", 10], [screened["name"], screened.dig("rules", "starting_cash"), screened.dig("rules", "chosen")]

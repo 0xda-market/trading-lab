@@ -5,6 +5,7 @@
 require "json"
 require "time"
 require_relative "research_store"
+require_relative "traders"
 require_relative "okx_lead_traders"
 require_relative "follow_plan"
 
@@ -144,7 +145,7 @@ module ZeroXDA
       def subscriptions(owner)
         owner = owner!(owner)
         @store.with do |db|
-          db.exec_params(
+          rows = db.exec_params(
             "SELECT s.unique_code, s.label, s.created_at, w.last_outcome, w.last_complete_read_at, w.open_positions, " \
             "CASE WHEN t.baselined_at IS NULL OR w.last_complete_read_at IS NULL THEN 0 ELSE " \
             "LEAST(90, GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (LEAST(w.last_complete_read_at, $2::timestamptz) - " \
@@ -154,6 +155,8 @@ module ZeroXDA
             "LEFT JOIN #{S}.lead_watch_targets t ON t.unique_code = s.unique_code " \
             "WHERE s.owner_ref = $1 ORDER BY s.created_at, s.unique_code", [owner, @clock.call.iso8601(6)]
           ).to_a
+          traders = Traders.dto(db, venue: "okx", codes: rows.map { |row| row.fetch("unique_code") })
+          rows.map { |row| row.merge("trader" => traders.fetch(row.fetch("unique_code"))) }
         end
       end
 
@@ -548,7 +551,7 @@ module ZeroXDA
         quote_deadline = wait_for_quote ? now - QUOTE_GRACE_SECONDS : now + 1
         @store.with do |db|
           db.exec_params(
-            "SELECT n.id, n.kind, n.owner_ref, n.unique_code, n.payload, n.created_at, COALESCE(s.label, n.payload->>'label') AS label, p.nickname AS trader_nickname, p.avatar_url AS trader_avatar, " \
+            "SELECT n.id, n.kind, n.owner_ref, n.unique_code, n.payload, n.created_at, COALESCE(s.label, n.payload->>'label') AS label, " \
             "s.owner_ref IS NOT NULL AS subscribed, e.sub_position_id, e.instrument, e.side, e.leverage, e.open_price, e.size, e.margin, " \
             "e.exchange_opened_at, e.observed_at, round(EXTRACT(EPOCH FROM e.observed_at - e.exchange_opened_at)::numeric, 3) AS detection_lag_seconds, " \
             "q.status AS quote_status, q.reason AS quote_reason, q.last AS quote_last, q.bid AS quote_bid, q.ask AS quote_ask, " \
@@ -559,7 +562,6 @@ module ZeroXDA
             "FROM #{S}.lead_watch_notifications n LEFT JOIN #{S}.lead_position_events e ON e.id = n.event_id " \
             "LEFT JOIN #{S}.lead_event_quotes q ON q.event_id = e.id " \
             "LEFT JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = n.owner_ref AND s.unique_code = n.unique_code " \
-            "LEFT JOIN #{S}.trader_profiles p ON p.unique_code = n.unique_code " \
             "LEFT JOIN #{S}.lead_watch_deliveries d ON d.notification_id = n.id " \
             "WHERE d.notification_id IS NULL AND n.created_at > $1 AND (n.kind = 'suggestion' OR s.owner_ref IS NOT NULL " \
             "OR (n.kind = 'closed' AND EXISTS (SELECT 1 FROM #{S}.position_watches w WHERE w.owner_ref = n.owner_ref " \
