@@ -45,9 +45,12 @@ class LeadWatchReportTest < Minitest::Test
   end
 
   # Position 1 was already open when the trader was first read, 2 opened fresh, 3 was seen late. All three
-  # close; Alice follows the trader and Bob only watches position 2 (he joined after its opening).
+  # close; Alice has followed the trader since before all of them and Bob only watches position 2 (he joined after its opening).
   def seed
-    @notes.subscribe(ALICE, CODE, "Trader")
+    @store.with do |db|
+      db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'Trader', $3)",
+                     [ALICE, CODE, (T0 - 86_400).iso8601])
+    end
     one = position(1, T0 - 7200)
     two = position(2, T0 + 50)
     three = position(3, T0 - 940)

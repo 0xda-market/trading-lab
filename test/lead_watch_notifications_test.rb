@@ -210,9 +210,10 @@ class LeadWatchNotificationsTest < Minitest::Test
 
   def test_a_living_card_reads_its_opening_keeps_its_plan_and_its_close_names_the_opening
     with_database do
-      @now = Time.now.utc
+      @now = Time.now.utc - 120
       @notes.subscribe(ALICE, CODE, "Lead")
       @notes.subscribe(BOB, CODE, "Lead")
+      @now += 120
       observe([], @now - 60)
       observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 56)], @now - 50)
       openings = @notes.pending.to_h { |item| [item.fetch("owner_ref"), item.fetch("id").to_i] }
@@ -348,18 +349,22 @@ class LeadWatchNotificationsTest < Minitest::Test
     with_database do
       now = Time.now.utc
       late = "c" * 64
+      midway = "d" * 64
       [ALICE, BOB].each { |owner| @notes.subscribe(owner, CODE, "Trader") }
       observe([], now - 60)
+      @now = now - 10
+      @notes.subscribe(midway, CODE, "Trader")
       observe([position(1, opened_at: now - 20)], now)
       openings = @store.with { |db| db.exec("SELECT id, owner_ref FROM trading_lab.lead_watch_notifications WHERE kind = 'opened'").to_a }
-      assert_equal [ALICE, BOB], openings.map { |row| row.fetch("owner_ref") }.sort
+      assert_equal [ALICE, BOB, midway].sort, openings.map { |row| row.fetch("owner_ref") }.sort
       bob = openings.find { |row| row.fetch("owner_ref") == BOB }.fetch("id").to_i
       @notes.acknowledge([{ "id" => bob, "outcome" => "undeliverable" }], kinds: %w[opened])
       @notes.subscribe(late, CODE, "Trader")
       2.times { |index| observe([], now + index + 1) }
       assert @watch.confirm_close(CODE, { "sub_position_id" => "1", "closed_at" => now.iso8601, "close_price" => "101" }, now + 3)
       closes = @store.with { |db| db.exec("SELECT owner_ref FROM trading_lab.lead_watch_notifications WHERE kind = 'closed'").column_values(0) }
-      # Bob's opening never reached him and the late subscriber never heard of it: neither gets the close.
+      # Bob's opening never reached him, the midway subscriber joined after OKX opened the trade and the
+      # late one never heard of it: none of them gets the close.
       assert_equal [ALICE], closes
     end
   end

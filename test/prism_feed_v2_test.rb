@@ -77,7 +77,7 @@ class PrismFeedV2Test < Minitest::Test
     @watch = Lab::LeadWatchStore.new(@store)
     @store.with do |db|
       [ALICE, BOB].each do |owner|
-        db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'Trader', now())", [owner, CODE])
+        db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'Trader', now() - interval '1 hour')", [owner, CODE])
       end
     end
     yield

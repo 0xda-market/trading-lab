@@ -103,14 +103,17 @@ module ZeroXDA
         values = [kind, unique_code, event_id, dedupe_key, JSON.generate(payload), at.utc.iso8601(6)]
         insert = "INSERT INTO #{S}.lead_watch_notifications (kind, unique_code, event_id, dedupe_key, payload, created_at, owner_ref) "
         if to == :subscribers && kind == "closed"
-          # A close is news only to whoever heard of the opening: an owner queued the opening of this very
-          # position (and it was not refused as undeliverable), or watches the position. A subscriber who
-          # never heard of the opening would get a close out of nowhere.
+          # A close is news only to whoever followed the trade from its start: an owner subscribed to the
+          # trader before OKX opened the position, was queued its opening (not refused as undeliverable),
+          # or watches the position. A subscriber who joined mid-trade, or never heard of the opening,
+          # would get a close out of nowhere.
           recipients = <<~SQL
             SELECT o.owner_ref FROM #{S}.lead_watch_notifications o
             JOIN #{S}.lead_position_events oe ON oe.id = o.event_id
             JOIN #{S}.lead_position_events ce ON ce.id = $3 AND ce.unique_code = oe.unique_code AND ce.sub_position_id = oe.sub_position_id
+            JOIN #{S}.lead_watch_subscriptions s ON s.owner_ref = o.owner_ref AND s.unique_code = o.unique_code
             WHERE o.kind = 'opened' AND o.unique_code = $2
+              AND s.created_at <= COALESCE(oe.exchange_opened_at, oe.observed_at)
               AND NOT EXISTS (SELECT 1 FROM #{S}.lead_watch_deliveries d WHERE d.notification_id = o.id AND d.outcome = 'undeliverable')
             UNION SELECT w.owner_ref FROM #{S}.position_watches w
             JOIN #{S}.lead_position_events e USING (unique_code, sub_position_id)
