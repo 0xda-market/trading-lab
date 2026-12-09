@@ -145,6 +145,12 @@ class PaperBankTest < Minitest::Test
       result = Lab::PaperBankStore.new(@store).bank("test")
       assert_equal [1, "10.0", "1010.0"], result.values_at("trades_closed", "realized_pnl", "equity")
       assert_equal %w[3], result["recent_closes"].map { |item| item["sub_position_id"] }
+      # The screening that chose the trader also stored the name OKX showed for him.
+      assert_equal [CHOSEN, "x"], result["by_trader"].first.values_at("unique_code", "nickname")
+      @store.with { |db| db.exec_params("UPDATE trading_lab.trader_profiles SET nickname = 'Decisive-MFI-Herb' WHERE unique_code = $1", [CHOSEN]) }
+      assert_equal "Decisive-MFI-Herb", Lab::PaperBankStore.new(@store).bank("test")["by_trader"].first["nickname"]
+      @store.with { |db| db.exec_params("DELETE FROM trading_lab.trader_profiles WHERE unique_code = $1", [CHOSEN]) }
+      refute Lab::PaperBankStore.new(@store).bank("test")["by_trader"].first.key?("nickname")
       assert_nil Lab::PaperBankStore.new(@store).bank("nope")
       screened = Lab::PaperBankStore.new(@store).bank
       assert_equal ["screened", "1000.0", 10], [screened["name"], screened.dig("rules", "starting_cash"), screened.dig("rules", "chosen")]
