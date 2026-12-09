@@ -185,11 +185,21 @@ module ZeroXDA
           bank = db.exec_params("SELECT * FROM #{S}.paper_banks WHERE name = $1", [name]).first
           next nil unless bank
           trades = db.exec_params(TRADES_SQL, [bank.fetch("started_at"), bank.fetch("chosen")]).map { |row| trade(row) }
-          PaperBank.call(bank, trades)
+          named(db, PaperBank.call(bank, trades))
         end
       end
 
       private
+
+      # The names OKX shows for the traders in the result, as the latest leaderboard row gave them. A trader
+      # never seen on a leaderboard has none and keeps only the code.
+      def named(db, result)
+        codes = result.fetch("by_trader").map { |item| item.fetch("unique_code") }.uniq
+        return result if codes.empty?
+        names = db.exec_params("SELECT unique_code, nickname FROM #{S}.trader_profiles WHERE nickname IS NOT NULL AND unique_code = ANY($1::text[])",
+                               ["{#{codes.join(",")}}"]).to_h { |row| [row.fetch("unique_code"), row.fetch("nickname")] }
+        result.merge("by_trader" => result.fetch("by_trader").map { |item| names.key?(item["unique_code"]) ? item.merge("nickname" => names.fetch(item["unique_code"])) : item })
+      end
 
       def trade(row)
         quote = lambda do |prefix|
