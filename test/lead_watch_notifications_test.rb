@@ -344,6 +344,26 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_a_close_goes_only_to_owners_told_of_its_opening
+    with_database do
+      now = Time.now.utc
+      late = "c" * 64
+      [ALICE, BOB].each { |owner| @notes.subscribe(owner, CODE, "Trader") }
+      observe([], now - 60)
+      observe([position(1, opened_at: now - 20)], now)
+      openings = @store.with { |db| db.exec("SELECT id, owner_ref FROM trading_lab.lead_watch_notifications WHERE kind = 'opened'").to_a }
+      assert_equal [ALICE, BOB], openings.map { |row| row.fetch("owner_ref") }.sort
+      bob = openings.find { |row| row.fetch("owner_ref") == BOB }.fetch("id").to_i
+      @notes.acknowledge([{ "id" => bob, "outcome" => "undeliverable" }], kinds: %w[opened])
+      @notes.subscribe(late, CODE, "Trader")
+      2.times { |index| observe([], now + index + 1) }
+      assert @watch.confirm_close(CODE, { "sub_position_id" => "1", "closed_at" => now.iso8601, "close_price" => "101" }, now + 3)
+      closes = @store.with { |db| db.exec("SELECT owner_ref FROM trading_lab.lead_watch_notifications WHERE kind = 'closed'").column_values(0) }
+      # Bob's opening never reached him and the late subscriber never heard of it: neither gets the close.
+      assert_equal [ALICE], closes
+    end
+  end
+
   def test_an_owner_cannot_hold_more_position_watches_than_subscriptions_and_a_known_one_stays_idempotent
     with_database do
       @notes.subscribe(ALICE, CODE, "Trader")

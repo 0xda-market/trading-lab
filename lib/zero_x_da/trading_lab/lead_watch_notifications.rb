@@ -94,22 +94,32 @@ module ZeroXDA
       end
 
       # Queues one notification of `kind` about `unique_code` for each owner in `to` (an Array of
-      # owner references) or, with `to: :subscribers`, for current trader subscribers and, on close, watchers of that position.
+      # owner references) or, with `to: :subscribers`, for current trader subscribers; a close goes only to owners told of that
+      # position's opening and to watchers of that position.
       # The same `dedupe_key` is queued at most once per owner. Runs in the caller's transaction.
       def self.queue(db, kind:, unique_code:, dedupe_key:, at:, to:, payload: {}, event_id: nil)
         raise ArgumentError, "kind must be one of #{KINDS.join(', ')}" unless KINDS.include?(kind)
         raise ArgumentError, "payload must be an object" unless payload.is_a?(Hash)
         values = [kind, unique_code, event_id, dedupe_key, JSON.generate(payload), at.utc.iso8601(6)]
         insert = "INSERT INTO #{S}.lead_watch_notifications (kind, unique_code, event_id, dedupe_key, payload, created_at, owner_ref) "
-        if to == :subscribers
+        if to == :subscribers && kind == "closed"
+          # A close is news only to whoever heard of the opening: an owner queued the opening of this very
+          # position (and it was not refused as undeliverable), or watches the position. A subscriber who
+          # never heard of the opening would get a close out of nowhere.
+          recipients = <<~SQL
+            SELECT o.owner_ref FROM #{S}.lead_watch_notifications o
+            JOIN #{S}.lead_position_events oe ON oe.id = o.event_id
+            JOIN #{S}.lead_position_events ce ON ce.id = $3 AND ce.unique_code = oe.unique_code AND ce.sub_position_id = oe.sub_position_id
+            WHERE o.kind = 'opened' AND o.unique_code = $2
+              AND NOT EXISTS (SELECT 1 FROM #{S}.lead_watch_deliveries d WHERE d.notification_id = o.id AND d.outcome = 'undeliverable')
+            UNION SELECT w.owner_ref FROM #{S}.position_watches w
+            JOIN #{S}.lead_position_events e USING (unique_code, sub_position_id)
+            WHERE e.id = $3 AND e.unique_code = $2
+          SQL
+          db.exec_params("#{insert}SELECT $1, $2, $3, $4, $5::jsonb, $6, owner_ref FROM (#{recipients}) recipients ON CONFLICT DO NOTHING",
+                         values).cmd_tuples
+        elsif to == :subscribers
           recipients = "SELECT owner_ref FROM #{S}.lead_watch_subscriptions WHERE unique_code = $2"
-          if kind == "closed"
-            recipients = [recipients, <<~SQL].join(" ")
-              UNION SELECT w.owner_ref FROM #{S}.position_watches w
-              JOIN #{S}.lead_position_events e USING (unique_code, sub_position_id)
-              WHERE e.id = $3 AND e.unique_code = $2
-            SQL
-          end
           db.exec_params("#{insert}SELECT $1, $2, $3, $4, $5::jsonb, $6, owner_ref FROM (#{recipients}) recipients ON CONFLICT DO NOTHING",
                          values).cmd_tuples
         else
