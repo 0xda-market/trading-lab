@@ -95,9 +95,12 @@ class PrismFeedV2Test < Minitest::Test
 
   # One position opens at base + 20 s (seen at base + 30), is gone at base + 90 and its close
   # (OKX time base + 85) is confirmed in the same cycle. Times are near now: the feed has a window.
-  def run_trade(base:, quotes: ScriptedQuotes.new(%w[101 120 121]), history: [{ "sub_position_id" => "1", "closed_at_ms" => 0, "closed_at" => nil, "close_price" => "112" }])
+  # `opened` runs once the position has been listed twice and is still open, as a consumer that
+  # delivered the opening would.
+  def run_trade(base:, quotes: ScriptedQuotes.new(%w[101 120 121]), history: [{ "sub_position_id" => "1", "closed_at_ms" => 0, "closed_at" => nil, "close_price" => "112" }],
+                mark: "100", opened: nil)
     @base = base
-    okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1)), reading(open_position(1)), reading, reading] },
+    okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1)), reading(open_position(1, mark_price: mark)), reading, reading] },
                           { CODE => [history.map { |row| row.merge("closed_at_ms" => ((base + 85).to_f * 1000).to_i, "closed_at" => (base + 85).iso8601(3)) }] })
     @now = base
     lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: quotes, interval_seconds: 15, subscribed: -> { [CODE] },
@@ -105,6 +108,7 @@ class PrismFeedV2Test < Minitest::Test
     [0, 30, 60, 75, 90].each do |offset|
       @now = base + offset
       lab.cycle
+      opened&.call if offset == 60
     end
   end
 
@@ -182,6 +186,23 @@ class PrismFeedV2Test < Minitest::Test
     end
   end
 
+  def test_the_close_carries_the_price_at_which_the_opening_reached_that_owner
+    with_database do
+      deliver = lambda do
+        openings = feed.select { |item| item.dig("artifact", "artifact_kind") == "trading.lead-opening" }
+        acks = openings.map { |item| { "id" => item.fetch("notification_id"), "outcome" => item["owner_ref"] == ALICE ? "sent" : "undeliverable" } }
+        assert_equal 200, call("POST", "/v1/watch/prism-notifications/acks", body: { acks: acks }.to_json).first
+      end
+      run_trade(base: Time.now.utc - 100, mark: "104", opened: deliver)
+      closes = feed.select { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }
+      # Bob's opening never reached him, so only Alice is told of the close; she heard of it at 104.
+      assert_equal [ALICE], closes.map { |item| item["owner_ref"] }
+      delivery = closes.first.dig("artifact", "payload", "at_delivery")
+      assert_equal "104.0", delivery.fetch("mark_price")
+      assert_in_delta @base + 60, Time.parse(delivery.fetch("observed_at")), 1
+    end
+  end
+
   def test_the_close_carries_both_results_and_the_traders_record_including_it
     with_database do
       run_trade(base: Time.now.utc - 100)
@@ -189,12 +210,14 @@ class PrismFeedV2Test < Minitest::Test
       assert_equal [ALICE, BOB], closes.map { |item| item["owner_ref"] }.sort
       payload = closes.first.dig("artifact", "payload")
       assert_equal "trading-lab-lead-close-#{closes.first['notification_id']}", closes.first.dig("artifact", "artifact_id")
-      assert_equal ["trading-lab.lead-close.v1", "BTC-USDT-SWAP", "long", "112.0", "65"], payload.values_at("schema_version", "instrument", "side", "close_price", "held_seconds")
+      assert_equal ["trading-lab.lead-close.v2", "BTC-USDT-SWAP", "long", "112.0", "65"], payload.values_at("schema_version", "instrument", "side", "close_price", "held_seconds")
       assert_equal({ "leverage" => "10.0", "margin" => "20.0", "size" => "2.0", "open_price" => "100.0" }, payload["stake"])
       # Leader: 112/100 - 1; follower: in at the ask 102, out at the bid 120, minus 10 bps in fees.
       assert_equal ["0.12", "1.2", "0.175471", nil], payload.values_at("trader_return", "trader_return_levered", "follower_return", "follower_unmeasured_reason")
       assert_equal ["insufficient_data", 1], payload["trader_record"].values_at("verdict", "trades_measured")
       assert_equal Time.parse(closes.first["expires_at"]), Time.parse(payload["observed_at"]) + 900
+      assert payload.key?("at_delivery")
+      assert_nil payload["at_delivery"], "an opening not yet acknowledged as sent tells no price at delivery"
     end
   end
 
