@@ -132,7 +132,7 @@ class PrismFeedV2Test < Minitest::Test
 
   def kept_profile(nickname: "OKX Nick", avatar: AVATAR)
     @store.with do |db|
-      db.exec_params("INSERT INTO trading_lab.trader_profiles (unique_code, nickname, avatar_url, seen_at) VALUES ($1, $2, $3, now())", [CODE, nickname, avatar])
+      Lab::Traders.remember(db, venue: "okx", code: CODE, source: "okx", name: nickname, avatar: avatar, seen_at: Time.now.utc)
     end
   end
 
@@ -146,7 +146,13 @@ class PrismFeedV2Test < Minitest::Test
       run_trade(base: Time.now.utc - 100)
       payloads = named("trading.lead-opening") + named("trading.lead-close")
       refute_empty payloads
-      payloads.each { |payload| assert_equal ["Trader", AVATAR], payload.values_at("trader_name", "trader_avatar") }
+      payloads.each do |payload|
+        assert_equal "Trader", payload["owner_label"]
+        trader = payload.fetch("trader")
+        assert_equal ["OKX Nick", AVATAR, [{ "venue" => "okx", "code" => CODE }]], trader.values_at("name", "avatar", "identities")
+        assert_match(/\A[1-9]\d*\z/, trader["id"])
+      end
+      assert_equal 1, payloads.map { |payload| payload.dig("trader", "id") }.uniq.size, "one trader, one entity"
     end
   end
 
@@ -155,17 +161,19 @@ class PrismFeedV2Test < Minitest::Test
       kept_profile
       @store.with { |db| db.exec_params("UPDATE trading_lab.lead_watch_subscriptions SET label = $1", [CODE]) }
       run_trade(base: Time.now.utc - 100)
-      assert_equal ["OKX Nick"], (named("trading.lead-opening") + named("trading.lead-close")).map { |payload| payload["trader_name"] }.uniq
+      payloads = named("trading.lead-opening") + named("trading.lead-close")
+      assert_equal [[nil, "OKX Nick"]], payloads.map { |payload| [payload["owner_label"], payload.dig("trader", "name")] }.uniq
     end
   end
 
-  def test_a_trader_nobody_has_named_adds_nothing_to_the_card
+  def test_a_trader_nobody_has_named_is_still_one_entity_without_a_name
     with_database do
       @store.with { |db| db.exec_params("UPDATE trading_lab.lead_watch_subscriptions SET label = $1", [CODE]) }
       run_trade(base: Time.now.utc - 100)
       (named("trading.lead-opening") + named("trading.lead-close")).each do |payload|
+        assert_nil payload["owner_label"]
+        assert_equal [nil, nil, [{ "venue" => "okx", "code" => CODE }]], payload["trader"].values_at("name", "avatar", "identities")
         refute payload.key?("trader_name")
-        refute payload.key?("trader_avatar")
       end
     end
   end

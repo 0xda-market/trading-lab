@@ -4,6 +4,7 @@
 
 require "json"
 require_relative "research_store"
+require_relative "traders"
 require_relative "lead_holdout"
 
 module ZeroXDA
@@ -41,18 +42,10 @@ module ZeroXDA
         end
       end
 
-      # What OKX showed of a trader at this screening replaces what was kept: names and pictures change.
+      # What the OKX leaderboard showed of a trader at this screening, as a fact about the lab's trader.
       def remember_profile(db, item, seen_at)
-        nickname = item.fetch("nickname").to_s.strip
-        avatar = item["avatar_url"]
-        return if nickname.empty? && avatar.nil?
-
-        db.exec_params(
-          "INSERT INTO #{S}.trader_profiles (unique_code, nickname, avatar_url, seen_at) VALUES ($1, $2, $3, $4) " \
-          "ON CONFLICT (unique_code) DO UPDATE SET nickname = EXCLUDED.nickname, avatar_url = EXCLUDED.avatar_url, seen_at = EXCLUDED.seen_at " \
-          "WHERE #{S}.trader_profiles.seen_at <= EXCLUDED.seen_at",
-          [item.fetch("unique_code"), nickname.empty? ? nil : nickname, avatar, seen_at.utc.iso8601(6)]
-        )
+        Traders.remember(db, venue: "okx", code: item.fetch("unique_code"), source: "okx", name: item.fetch("nickname"),
+                             avatar: item["avatar_url"], seen_at: seen_at)
       end
 
       # The latest screening with its traders, those that passed first by rank; nil before the first.

@@ -5,6 +5,7 @@
 require "bigdecimal"
 require "time"
 require_relative "research_store"
+require_relative "traders"
 
 module ZeroXDA
   module TradingLab
@@ -191,14 +192,16 @@ module ZeroXDA
 
       private
 
-      # The names OKX shows for the traders in the result, as the latest leaderboard row gave them. A trader
-      # never seen on a leaderboard has none and keeps only the code.
+      # Each trader in the result as the lab's trader entity; `nickname` repeats its name for consumers
+      # that read the older field.
       def named(db, result)
         codes = result.fetch("by_trader").map { |item| item.fetch("unique_code") }.uniq
         return result if codes.empty?
-        names = db.exec_params("SELECT unique_code, nickname FROM #{S}.trader_profiles WHERE nickname IS NOT NULL AND unique_code = ANY($1::text[])",
-                               ["{#{codes.join(",")}}"]).to_h { |row| [row.fetch("unique_code"), row.fetch("nickname")] }
-        result.merge("by_trader" => result.fetch("by_trader").map { |item| names.key?(item["unique_code"]) ? item.merge("nickname" => names.fetch(item["unique_code"])) : item })
+        traders = Traders.dto(db, venue: "okx", codes: codes)
+        result.merge("by_trader" => result.fetch("by_trader").map do |item|
+          trader = traders.fetch(item["unique_code"])
+          item.merge("trader" => trader).merge(trader["name"] ? { "nickname" => trader["name"] } : {})
+        end)
       end
 
       def trade(row)
