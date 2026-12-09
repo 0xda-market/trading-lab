@@ -11,6 +11,7 @@ require_relative "copy_replay"
 require_relative "copy_quotes"
 require_relative "copy_replay_jobs"
 require_relative "research_store"
+require_relative "research_targets"
 require_relative "market_tick_store"
 require_relative "telegram_signal_store"
 require_relative "lead_watch_store"
@@ -111,7 +112,7 @@ module ZeroXDA
         return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id
         # Public trader codes only, no owner. The service has no public route in production, so the Prism
         # scheduler on the same private network reads this without a credential of its own.
-        return reply(200, status: "ok", data: { "traders" => watch_notifications_store.subscribed_traders.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) }) if route.last == PRISM_TARGETS_PATH
+        return reply(200, status: "ok", data: { "traders" => research_targets.all }) if route.last == PRISM_TARGETS_PATH
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
@@ -526,6 +527,11 @@ module ZeroXDA
       def watch_acknowledge(document, opening:)
         raise ArgumentError, "body must be {\"acks\": [...]}" unless document.is_a?(Hash) && document.keys == ["acks"]
         reply(200, status: "ok", data: { "recorded" => watch_notifications_store.acknowledge(document["acks"], **(opening ? { kinds: LeadWatchNotifications::PRISM_KINDS } : { opening: false })) })
+      end
+
+      def research_targets
+        raise ResearchStore::Unavailable, "no store" unless @store
+        ResearchTargets.new(@store)
       end
 
       def watch_notifications_store

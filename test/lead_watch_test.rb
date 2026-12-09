@@ -419,6 +419,23 @@ class LeadWatchTest < Minitest::Test
     end
   end
 
+  def test_pinned_traders_come_from_the_database_and_lead_the_target_list
+    require_relative "../lib/zero_x_da/trading_lab/research_targets"
+    with_database do
+      seed = "757CC8A7D7FAC010"
+      @store.with do |db|
+        db.exec_params("INSERT INTO trading_lab.lead_watch_pinned (unique_code, created_at) VALUES ($1, now() + interval '1 second')", [OTHER])
+        db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions VALUES ($1,$2,'test',$3)", ["a" * 64, CODE, T0.iso8601])
+      end
+      targets = Lab::ResearchTargets.new(@store, screened: -> { [CODE, "nonsense"] }, outstanding: -> { [OTHER] })
+      assert_equal [seed, OTHER], targets.pinned
+      assert_equal [seed, OTHER, CODE], targets.all
+      watcher = Lab::LeadWatcher.new(leaders: [], pinned: -> { targets.pinned }, store: Lab::LeadWatchStore.new(@store))
+      assert_equal [seed, OTHER], watcher.targets([])
+      assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: [], store: Lab::LeadWatchStore.new(@store)) }
+    end
+  end
+
   def test_watcher_arguments_are_checked
     store = Object.new
     assert_raises(ArgumentError) { Lab::LeadWatcher.new(leaders: [], store: store) }
