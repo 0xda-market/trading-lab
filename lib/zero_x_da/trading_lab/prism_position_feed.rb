@@ -11,15 +11,14 @@ module ZeroXDA
       # A failed read is retried after `pause` seconds; with `once` it is raised.
       TRANSIENT = [IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, JSON::ParserError, ResearchStore::Unavailable].freeze
 
-      def run(url:, token:, once:, stop:, pause: 5)
+      def run(url:, once:, stop:, pause: 5)
         uri = URI.parse(url)
-        raise ArgumentError, "invalid Prism feed configuration" unless uri.is_a?(URI::HTTP) && uri.host && !uri.userinfo && !token.empty?
+        raise ArgumentError, "invalid Prism feed configuration" unless uri.is_a?(URI::HTTP) && uri.host && !uri.userinfo
         until stop.call
           begin
             after = @store.with { |db| db.exec("SELECT seq FROM #{S}.prism_position_cursor").first.fetch("seq").to_i }
             request = Net::HTTP::Post.new(uri)
-            request["Authorization"] = "Bearer #{token}"
-            request["Content-Type"] = "application/json"
+              request["Content-Type"] = "application/json"
             request.body = JSON.generate(after: after, limit: 10)
             body = +""
             Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: 15) do |http|

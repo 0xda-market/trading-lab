@@ -193,7 +193,6 @@ def watch_leaders(argv)
   if ENV["TRADING_LAB_PRISM_POSITION_FEED_URL"]
     require_relative "../lib/zero_x_da/trading_lab/prism_position_feed"
     return lab::PrismPositionFeed.new(store).run(url: ENV.fetch("TRADING_LAB_PRISM_POSITION_FEED_URL"),
-                                                 token: ENV.fetch("TRADING_LAB_PRISM_POSITION_FEED_TOKEN"),
                                                  once: options[:once], stop: -> { stopping })
   end
   lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
