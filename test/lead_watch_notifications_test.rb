@@ -647,14 +647,13 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
-  def test_prism_targets_are_distinct_public_codes_and_need_the_token
+  def test_prism_targets_are_distinct_public_codes_without_a_credential
     with_database do
       @notes.subscribe(ALICE, CODE, "Lead")
       @notes.subscribe(BOB, CODE, "Same")
       app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: @okx)
       path = "/v1/watch/prism-targets"
-      assert_equal 401, call(app, "GET", path, owner: nil, token: "wrong").first
-      status, body = call(app, "GET", path, owner: nil)
+      status, body = call(app, "GET", path, owner: nil, token: "wrong")
       assert_equal [200, [CODE]], [status, body.dig("data", "traders")]
       refute_includes JSON.generate(body), ALICE
     end
