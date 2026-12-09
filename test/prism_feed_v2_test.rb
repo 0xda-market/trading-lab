@@ -116,14 +116,14 @@ class PrismFeedV2Test < Minitest::Test
     Lab::HTTPApp.new(token: "test-secret", store: @store, market_quotes: ScriptedQuotes.new([]))
   end
 
-  def call(method, path, query: "", body: nil)
+  def call(method, path, query: "", body: nil, close_version: nil)
     status, _, output = app.call("REQUEST_METHOD" => method, "PATH_INFO" => path, "QUERY_STRING" => query, "HTTP_AUTHORIZATION" => "Bearer test-secret",
-                                 "CONTENT_TYPE" => "application/json", "rack.input" => StringIO.new(body.to_s))
+                                 "HTTP_X_TRADING_WATCH_CLOSE_VERSION" => close_version, "CONTENT_TYPE" => "application/json", "rack.input" => StringIO.new(body.to_s))
     [status, JSON.parse(output.join)]
   end
 
-  def feed(schema: 2)
-    status, body = call("GET", "/v1/watch/prism-notifications", query: schema ? "schema=#{schema}" : "")
+  def feed(schema: 2, close_version: "2")
+    status, body = call("GET", "/v1/watch/prism-notifications", query: schema ? "schema=#{schema}" : "", close_version: close_version)
     assert_equal 200, status
     body.dig("data", "notifications")
   end
@@ -218,6 +218,9 @@ class PrismFeedV2Test < Minitest::Test
       assert_equal Time.parse(closes.first["expires_at"]), Time.parse(payload["observed_at"]) + 900
       assert payload.key?("at_delivery")
       assert_nil payload["at_delivery"], "an opening not yet acknowledged as sent tells no price at delivery"
+      legacy = feed(close_version: nil).find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }.dig("artifact", "payload")
+      assert_equal "trading-lab.lead-close.v1", legacy["schema_version"]
+      refute legacy.key?("at_delivery")
     end
   end
 

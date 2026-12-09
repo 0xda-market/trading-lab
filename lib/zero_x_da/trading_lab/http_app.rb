@@ -494,7 +494,7 @@ module ZeroXDA
         return reply(414, error: "query_too_long") if query.bytesize > MAX_QUERY_BYTES
         if path == PRISM_NOTIFICATIONS_PATH
           limit, schema = prism_feed_query(query)
-          return reply(200, status: "ok", data: { "notifications" => prism_watch.pending(limit: limit, schema: schema) })
+          return reply(200, status: "ok", data: { "notifications" => prism_watch.pending(limit: limit, schema: schema, close_version: env["HTTP_X_TRADING_WATCH_CLOSE_VERSION"] == "2" ? 2 : 1) })
         end
         limit = watch_limit(query)
         reply(200, status: "ok", data: { "decisions" => prism_watch.journal(owner: env["HTTP_X_TRADING_WATCH_OWNER"], limit: limit) })

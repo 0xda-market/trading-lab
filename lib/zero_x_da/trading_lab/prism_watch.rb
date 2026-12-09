@@ -27,13 +27,13 @@ module ZeroXDA
       # schema 1 is the original feed: openings only, with the fields the first Hub contract knows.
       # schema 2 adds the trader's stake and the quote at the moment of the signal to openings, and
       # carries confirmed closes and losing streaks; every payload names the trader's record.
-      def pending(limit:, schema: 1)
+      def pending(limit:, schema: 1, close_version: 1)
         raise ArgumentError, "schema must be 1 or 2" unless [1, 2].include?(schema)
         return pending_v1(limit) if schema == 1
 
         notifications = LeadWatchNotifications.new(@store).pending(limit: limit, kinds: LeadWatchNotifications::PRISM_KINDS, wait_for_quote: true)
         records = {}
-        marks = delivery_marks(notifications.filter_map { |notification| notification["opening_id"] })
+        marks = close_version == 2 ? delivery_marks(notifications.filter_map { |notification| notification["opening_id"] }) : nil
         notifications.map do |notification|
           code = notification.fetch("unique_code")
           record = (records[code] ||= LeadWatchStore.new(@store).record_summary(code))
@@ -136,7 +136,7 @@ module ZeroXDA
         when "opened"
           { "artifact_id" => "trading-lab-lead-opening-#{id}", "artifact_kind" => KIND, "payload" => opening_v2(notification, record).merge(profile(notification)) }
         when "closed"
-          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => close_v2(notification, marks).merge(profile(notification)) }
+          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => (marks ? close_v2(notification, marks) : notification.fetch("payload")).merge(profile(notification)) }
         else
           { "artifact_id" => "trading-lab-lead-loss-streak-#{id}", "artifact_kind" => STREAK_KIND, "payload" => streak_v2(notification, record).merge(profile(notification)) }
         end
