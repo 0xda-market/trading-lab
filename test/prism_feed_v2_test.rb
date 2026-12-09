@@ -77,7 +77,7 @@ class PrismFeedV2Test < Minitest::Test
     @watch = Lab::LeadWatchStore.new(@store)
     @store.with do |db|
       [ALICE, BOB].each do |owner|
-        db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'Trader', now())", [owner, CODE])
+        db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'Trader', now() - interval '1 hour')", [owner, CODE])
       end
     end
     yield
@@ -198,7 +198,7 @@ class PrismFeedV2Test < Minitest::Test
     end
   end
 
-  def test_a_close_of_a_position_the_lab_never_saw_open_has_no_follower_result
+  def test_a_close_of_a_position_the_lab_never_saw_open_is_not_announced
     with_database do
       @base = Time.now.utc - 100
       okx = ScriptedOkx.new({ CODE => [reading(open_position(1)), reading(open_position(1)), reading, reading] },
@@ -206,8 +206,8 @@ class PrismFeedV2Test < Minitest::Test
       lab = Lab::LeadWatcher.new(leaders: [CODE], store: @watch, okx: okx, quotes: ScriptedQuotes.new(%w[95 96]), interval_seconds: 15, subscribed: -> { [CODE] },
                                  clock: -> { @now }, sleeper: ->(_) {}, log: ->(_) {})
       [0, 30, 60, 90].each { |offset| @now = @base + offset; lab.cycle }
-      payload = feed.find { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }.dig("artifact", "payload")
-      assert_equal ["-0.1", nil, "not_seen_opening"], payload.values_at("trader_return", "follower_return", "follower_unmeasured_reason")
+      # Nobody was told of its opening, so its close would come out of nowhere.
+      assert_empty feed.select { |item| item.dig("artifact", "artifact_kind") == "trading.lead-close" }
     end
   end
 

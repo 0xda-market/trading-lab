@@ -45,9 +45,12 @@ class LeadWatchReportTest < Minitest::Test
   end
 
   # Position 1 was already open when the trader was first read, 2 opened fresh, 3 was seen late. All three
-  # close; Alice follows the trader and Bob only watches position 2 (he joined after its opening).
+  # close; Alice has followed the trader since before all of them and Bob only watches position 2 (he joined after its opening).
   def seed
-    @notes.subscribe(ALICE, CODE, "Trader")
+    @store.with do |db|
+      db.exec_params("INSERT INTO trading_lab.lead_watch_subscriptions (owner_ref, unique_code, label, created_at) VALUES ($1, $2, 'Trader', $3)",
+                     [ALICE, CODE, (T0 - 86_400).iso8601])
+    end
     one = position(1, T0 - 7200)
     two = position(2, T0 + 50)
     three = position(3, T0 - 940)
@@ -76,10 +79,10 @@ class LeadWatchReportTest < Minitest::Test
       assert_equal({ "fresh" => 1, "late" => 1 }, openings["by_policy"])
       assert_equal({ "n" => 2, "min" => 10, "p50" => 10, "p90" => 1060, "max" => 1060 }, openings["lag_seconds"])
       assert_equal({ "n" => 2, "min" => 60, "p50" => 60, "p90" => 60, "max" => 60 }, openings["gap_seconds"])
-      assert_equal({ "opened" => { "sent" => 1 }, "closed" => { "undelivered" => 3 } }, report["notifications"])
+      # A close goes only to whoever heard of that position's opening or watches the position.
+      assert_equal({ "opened" => { "sent" => 1 }, "closed" => { "undelivered" => 2 } }, report["notifications"])
       assert_equal({ "baseline" => 1, "opened" => 1 }, report["closes"]["confirmed_by_first_sight"])
-      assert_equal({ "opening_announced/follows_trader" => 1, "opening_not_announced/follows_trader" => 1,
-                     "opening_not_announced/watches_position_only" => 1 }, report["closes"]["queued"])
+      assert_equal({ "opening_announced/follows_trader" => 1, "opening_not_announced/watches_position_only" => 1 }, report["closes"]["queued"])
       assert_equal({ "closed" => 2, "open" => 1 }, report["positions"])
       assert_equal({ "watched" => 1, "last_outcome" => { "ok" => 1 }, "never_read_completely" => 0, "read_older_than_gap" => 0,
                      "read_age_seconds" => { "n" => 1, "min" => 60, "p50" => 60, "p90" => 60, "max" => 60 } }, report["traders"])
