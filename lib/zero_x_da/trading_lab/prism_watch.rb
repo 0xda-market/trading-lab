@@ -27,16 +27,17 @@ module ZeroXDA
       # schema 1 is the original feed: openings only, with the fields the first Hub contract knows.
       # schema 2 adds the trader's stake and the quote at the moment of the signal to openings, and
       # carries confirmed closes and losing streaks; every payload names the trader's record.
-      def pending(limit:, schema: 1)
+      def pending(limit:, schema: 1, close_version: 1)
         raise ArgumentError, "schema must be 1 or 2" unless [1, 2].include?(schema)
         return pending_v1(limit) if schema == 1
 
         notifications = LeadWatchNotifications.new(@store).pending(limit: limit, kinds: LeadWatchNotifications::PRISM_KINDS, wait_for_quote: true)
         records = {}
+        marks = close_version == 2 ? delivery_marks(notifications.filter_map { |notification| notification["opening_id"] }) : nil
         notifications.map do |notification|
           code = notification.fetch("unique_code")
           record = (records[code] ||= LeadWatchStore.new(@store).record_summary(code))
-          envelope(notification, artifact_v2(notification, record))
+          envelope(notification, artifact_v2(notification, record, marks))
         end
       end
 
@@ -129,13 +130,13 @@ module ZeroXDA
         timestamp(Time.parse(notification.fetch("created_at")) + LeadWatchNotifications::DELIVERY_WINDOW_SECONDS)
       end
 
-      def artifact_v2(notification, record)
+      def artifact_v2(notification, record, marks)
         id = notification.fetch("id")
         case notification.fetch("kind")
         when "opened"
           { "artifact_id" => "trading-lab-lead-opening-#{id}", "artifact_kind" => KIND, "payload" => opening_v2(notification, record).merge(profile(notification)) }
         when "closed"
-          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => notification.fetch("payload").merge(profile(notification)) }
+          { "artifact_id" => "trading-lab-lead-close-#{id}", "artifact_kind" => CLOSE_KIND, "payload" => (marks ? close_v2(notification, marks) : notification.fetch("payload")).merge(profile(notification)) }
         else
           { "artifact_id" => "trading-lab-lead-loss-streak-#{id}", "artifact_kind" => STREAK_KIND, "payload" => streak_v2(notification, record).merge(profile(notification)) }
         end
@@ -180,6 +181,26 @@ module ZeroXDA
         quote["entry_price"] = entry.to_s("F")
         quote["entry_slippage_bps"] = ((side == "long" ? entry / traders - 1 : 1 - entry / traders) * 10_000).round(1).to_s("F") if traders&.positive?
         quote
+      end
+
+      # v2 adds the price at the moment the opening reached this owner, so the card can show how the
+      # price went: the trader's entry, the price when the owner heard of it, the trader's exit. It is
+      # null when the owner was never told of the opening or the mark was hidden then.
+      def close_v2(notification, marks)
+        mark = marks[notification["opening_id"]&.to_s]
+        notification.fetch("payload").merge("schema_version" => "trading-lab.lead-close.v2",
+                                            "at_delivery" => mark && { "mark_price" => text(mark.fetch("mark_price")),
+                                                                       "observed_at" => timestamp(Time.parse(mark.fetch("mark_seen_at"))) })
+      end
+
+      def delivery_marks(opening_ids)
+        return {} if opening_ids.empty?
+
+        @store.with do |db|
+          db.exec_params("SELECT notification_id, mark_price, mark_seen_at FROM #{S}.lead_watch_deliveries " \
+                         "WHERE notification_id = ANY($1::bigint[]) AND mark_price IS NOT NULL", ["{#{opening_ids.join(',')}}"])
+            .to_h { |row| [row.fetch("notification_id"), row] }
+        end
       end
 
       def streak_v2(notification, record)

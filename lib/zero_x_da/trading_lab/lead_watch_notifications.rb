@@ -599,8 +599,16 @@ module ZeroXDA
             missing = rows.map(&:first) - known
             raise ArgumentError, "unknown notification #{missing.first}" unless missing.empty?
             rows.sum do |id, outcome|
-              db.exec_params("INSERT INTO #{S}.lead_watch_deliveries (notification_id, outcome, acknowledged_at) VALUES ($1, $2, $3) " \
-                             "ON CONFLICT (notification_id) DO NOTHING", [id, outcome, at]).cmd_tuples
+              # An opening that reached its owner keeps the position's latest known mark: the price then.
+              db.exec_params(<<~SQL, [id, outcome, at]).cmd_tuples
+                INSERT INTO #{S}.lead_watch_deliveries (notification_id, outcome, acknowledged_at, mark_price, mark_seen_at)
+                SELECT n.id, $2, $3, m.mark_price, m.last_seen_at FROM #{S}.lead_watch_notifications n
+                LEFT JOIN #{S}.lead_position_events e ON e.id = n.event_id
+                LEFT JOIN #{S}.lead_position_states m ON m.unique_code = e.unique_code AND m.sub_position_id = e.sub_position_id
+                  AND m.mark_price IS NOT NULL AND n.kind = 'opened' AND $2 = 'sent'
+                WHERE n.id = $1
+                ON CONFLICT (notification_id) DO NOTHING
+              SQL
             end
           end
         end
