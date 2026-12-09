@@ -197,9 +197,9 @@ class LeadWatchTest < Minitest::Test
     require_relative "../lib/zero_x_da/trading_lab/prism_position_feed"
     with_database do
       reader = Lab::PrismPositionFeed.new(@store)
-      assert_raises(SystemCallError) { reader.run(url: "http://127.0.0.1:1/feed", token: "t", once: true, stop: -> { false }) }
+      assert_raises(SystemCallError) { reader.run(url: "http://127.0.0.1:1/feed", once: true, stop: -> { false }) }
       calls = 0
-      reader.run(url: "http://127.0.0.1:1/feed", token: "t", once: false, pause: 0, stop: -> { (calls += 1) > 2 })
+      reader.run(url: "http://127.0.0.1:1/feed", once: false, pause: 0, stop: -> { (calls += 1) > 2 })
       assert_operator calls, :>, 2
     end
   end
