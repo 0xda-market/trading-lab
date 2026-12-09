@@ -654,7 +654,7 @@ class LeadWatchNotificationsTest < Minitest::Test
       app = Lab::HTTPApp.new(token: "test-secret", store: @store, leaders: @okx)
       path = "/v1/watch/prism-targets"
       status, body = call(app, "GET", path, owner: nil, token: "wrong")
-      assert_equal [200, [CODE]], [status, body.dig("data", "traders")]
+      assert_equal [200, ["757CC8A7D7FAC010", CODE]], [status, body.dig("data", "traders")]
       refute_includes JSON.generate(body), ALICE
     end
   end

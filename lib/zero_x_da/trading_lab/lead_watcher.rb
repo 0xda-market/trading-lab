@@ -32,13 +32,15 @@ module ZeroXDA
       # How many of the latest screening's best traders are watched, so their forward record builds up.
       MAX_SCREENED = 10
 
-      def initialize(leaders:, store:, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil, screened: -> { [] }, outstanding: -> { [] }, focused: -> { [] },
+      def initialize(leaders:, store:, pinned: nil, okx: OkxLeadTraders.new, interval_seconds: 60, subscribed: -> { [] }, quotes: nil, screened: -> { [] }, outstanding: -> { [] }, focused: -> { [] },
                      monotonic: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
                      clock: -> { Time.now.utc }, sleeper: ->(seconds) { sleep(seconds) }, stop: -> { false }, log: ->(line) { warn(line) })
         @focused = focused
         @monotonic = monotonic
         @leaders = leaders.map(&:to_s)
-        unless (1..MAX_LEADERS).cover?(@leaders.size) && @leaders.uniq.size == @leaders.size && @leaders.all? { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
+        # `pinned` returns the traders registered in the database; with it, no configured leader is needed.
+        @pinned = pinned
+        unless ((@pinned ? 0 : 1)..MAX_LEADERS).cover?(@leaders.size) && @leaders.uniq.size == @leaders.size && @leaders.all? { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
           raise ArgumentError, "specify between 1 and #{MAX_LEADERS} distinct lead trader codes"
         end
         raise ArgumentError, "interval_seconds must be at least #{MIN_INTERVAL_SECONDS}" unless interval_seconds.is_a?(Integer) && interval_seconds >= MIN_INTERVAL_SECONDS
@@ -109,7 +111,17 @@ module ZeroXDA
       # Keep independent sources available when any one source fails.
       def targets(followed = followed_codes)
         wished = followed.select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
-        (@leaders + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) + screened + outstanding).uniq
+        (@leaders + pinned_codes + wished.uniq.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) + screened + outstanding).uniq
+      end
+
+      # The traders Market registered, read each cycle so that a change needs no restart. A store that cannot
+      # be read leaves the configured leaders as they are.
+      def pinned_codes
+        return [] unless @pinned
+        @pinned.call.map(&:to_s).select { |code| OkxLeadTraders::UNIQUE_CODE.match?(code) }
+      rescue *RETRYABLE => error
+        @log.call("lead watcher: pinned traders unavailable: #{error.message}")
+        []
       end
 
       # The best traders of the latest screening, after the configured and subscribed ones. A screening

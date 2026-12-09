@@ -158,6 +158,7 @@ end
 
 def watch_leaders(argv)
   require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
+  require_relative "../lib/zero_x_da/trading_lab/research_targets"
   lab = ZeroXDA::TradingLab
   options = { leaders: ENV.fetch("TRADING_LAB_WATCH_LEADERS", "").split(",").map(&:strip).reject(&:empty?), interval_seconds: 60 }
   parser = OptionParser.new do |p|
@@ -195,7 +196,8 @@ def watch_leaders(argv)
     return lab::PrismPositionFeed.new(store).run(url: ENV.fetch("TRADING_LAB_PRISM_POSITION_FEED_URL"),
                                                  once: options[:once], stop: -> { stopping })
   end
-  lab::LeadWatcher.new(leaders: options[:leaders], store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
+  research = lab::ResearchTargets.new(store)
+  lab::LeadWatcher.new(leaders: options[:leaders], pinned: -> { research.pinned }, store: lab::LeadWatchStore.new(store), okx: lab::OkxLeadTraders.coordinated(store.independent_connection), interval_seconds: options[:interval_seconds],
                        focused: -> { subscriptions.focused_traders }, quotes: lab::OkxQuotes.new, subscribed: -> { subscriptions.subscribed_traders },
                        outstanding: -> { lab::LeadScreenStore.new(store).outstanding_traders },
                        screened: -> { lab::LeadScreenStore.new(store).chosen(limit: lab::LeadWatcher::MAX_SCREENED) },

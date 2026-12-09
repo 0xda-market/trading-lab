@@ -199,7 +199,7 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab collect
 TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab watch-leaders --leader 9A8534AB09862774 --leader 811846999954962957
 ```
 
-Leaders come from `--leader` (repeatable, at most 50) and `TRADING_LAB_WATCH_LEADERS` (comma-separated unique codes). `--interval-seconds` (default 60, minimum 15) is the pause between cycles; `--once` runs one cycle. The shared throttle keeps OKX's documented 5 requests per 2 seconds per IP, so a cycle over 50 traders takes about 20 seconds before the pause.
+Leaders come from the `trading_lab.lead_watch_pinned` table (Market registers them there; the deployment names none), plus `--leader` (repeatable, at most 50) and the optional `TRADING_LAB_WATCH_LEADERS` (comma-separated unique codes), which are kept for a one-off run. `GET /v1/watch/prism-targets` returns the same set: pinned, subscribed, the latest screening's best, then those with an open position the paper bank took, at most 200. `--interval-seconds` (default 60, minimum 15) is the pause between cycles; `--once` runs one cycle. The shared throttle keeps OKX's documented 5 requests per 2 seconds per IP, so a cycle over 50 traders takes about 20 seconds before the pause.
 
 **What is recorded** (`lead_position_events`, append-only, migration 004). One row per change, stamped with the lab's own clock as `observed_at`, OKX's open time as `exchange_opened_at` and the trader's previous complete read as `previous_read_at`:
 - `baseline`: open at the first read of the trader. The first read is never an alert, so restarting the watcher or adding a trader cannot raise a flood of false openings; a trader with nothing open at that moment is still baselined.
