@@ -109,10 +109,12 @@ module ZeroXDA
                  ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id
+        # Public trader codes only, no owner. The service has no public route in production, so the Prism
+        # scheduler on the same private network reads this without a credential of its own.
+        return reply(200, status: "ok", data: { "traders" => watch_notifications_store.subscribed_traders.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) }) if route.last == PRISM_TARGETS_PATH
         authorization = env["HTTP_AUTHORIZATION"].to_s
         provided = authorization.delete_prefix("Bearer ")
         return reply(401, error: "unauthorized") unless authorization.start_with?("Bearer ") && secure_equal?(provided, @token)
-        return reply(200, status: "ok", data: { "traders" => watch_notifications_store.subscribed_traders.first(LeadWatchNotifications::MAX_SUBSCRIBED_TRADERS) }) if route.last == PRISM_TARGETS_PATH
         return subscription_replay(env) if route.last == SUBSCRIPTION_REPLAY_PATH
         if cancelled
           data = watch_notifications_store.cancel_acceptance(env["HTTP_X_TRADING_WATCH_OWNER"], cancelled)
