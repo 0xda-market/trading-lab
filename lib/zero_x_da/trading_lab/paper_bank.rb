@@ -22,15 +22,31 @@ module ZeroXDA
     module PaperBank
       MIN_STAKE = BigDecimal("1")
 
+      MAX_ADVERSE_BPS = 25
+
       module_function
 
       # `bank` holds the rules (starting_cash, stake_share, max_trader_share, fee_bps); `trades` are the
       # openings of chosen traders, oldest first. Returns the bank's state.
       def call(bank, trades)
+        ordered = events(trades)
+        baseline = replay(bank, ordered)
+        filtered = replay(bank, ordered, max_adverse_bps: MAX_ADVERSE_BPS)
+        comparison = filtered.slice("equity", "return", "realized_pnl", "unrealized_pnl", "trades_closed",
+                                    "wins", "losses", "max_drawdown_realized", "skipped")
+        comparison["max_adverse_bps"] = MAX_ADVERSE_BPS
+        comparison["open_count"] = filtered.fetch("open_positions").size
+        comparison["equity_delta"] = decimal(BigDecimal(filtered.fetch("equity")) - BigDecimal(baseline.fetch("equity")))
+        baseline.merge("entry_filter" => comparison)
+      end
+
+      # Same chronological evidence, independent cash, fees and exposure limits.
+      def replay(bank, ordered, max_adverse_bps: nil)
         state = { cash: BigDecimal(bank.fetch("starting_cash").to_s), open: {}, closed: [], skipped: Hash.new(0), peak: nil, drawdown: BigDecimal("0") }
         rules = rules(bank)
         state[:peak] = state[:cash]
-        events(trades).each do |at, kind, trade|
+        rules[:max_adverse_bps] = max_adverse_bps
+        ordered.each do |at, kind, trade|
           kind == :open ? open(state, rules, trade) : close(state, rules, trade, at)
         end
         summary(bank, rules, state)
@@ -55,6 +71,17 @@ module ZeroXDA
         direction = { "long" => 1, "short" => -1 }[trade["side"]]
         entry = direction && fresh_price(trade["entry_quote"], direction.positive? ? "ask" : "bid")
         return state[:skipped][direction ? "no_entry_quote" : "unknown_side"] += 1 unless entry
+
+        if rules[:max_adverse_bps]
+          # Only the opening event is causal. Never backfill from the final position state.
+          leader = BigDecimal(trade["open_price"].to_s, exception: false)
+          unless leader&.finite? && leader.positive?
+            return state[:skipped]["no_leader_entry"] += 1
+          end
+          if direction * (entry - leader) * 10_000 > leader * rules[:max_adverse_bps]
+            return state[:skipped]["adverse_entry"] += 1
+          end
+        end
 
         equity = at_cost(state)
         held = state[:open].values.select { |item| item[:trader] == trade.fetch("unique_code") }.sum { |item| item[:stake] }
@@ -161,7 +188,7 @@ module ZeroXDA
     class PaperBankStore
       S = ResearchStore::SCHEMA
       TRADES_SQL = <<~SQL
-        SELECT o.unique_code, o.sub_position_id, GREATEST(o.observed_at, eq.fetched_at) AS entry_at, o.side, o.instrument, st.status, st.mark_price, st.close_price,
+        SELECT o.unique_code, o.sub_position_id, GREATEST(o.observed_at, eq.fetched_at) AS entry_at, o.side, o.open_price, o.instrument, st.status, st.mark_price, st.close_price,
                eq.status AS entry_status, eq.bid AS entry_bid, eq.ask AS entry_ask, eq.last AS entry_last,
                GREATEST(d.observed_at, xq.fetched_at) AS exit_at, xq.status AS exit_status, xq.bid AS exit_bid, xq.ask AS exit_ask, xq.last AS exit_last
         FROM #{S}.lead_position_events o
@@ -209,7 +236,7 @@ module ZeroXDA
           next nil unless row["#{prefix}_status"]
           { "status" => row["#{prefix}_status"], "bid" => row["#{prefix}_bid"], "ask" => row["#{prefix}_ask"], "last" => row["#{prefix}_last"] }
         end
-        row.slice("unique_code", "sub_position_id", "entry_at", "side", "instrument", "status", "mark_price", "close_price", "exit_at")
+        row.slice("unique_code", "sub_position_id", "entry_at", "side", "open_price", "instrument", "status", "mark_price", "close_price", "exit_at")
            .merge("entry_quote" => quote.call("entry"), "exit_quote" => quote.call("exit"))
       end
     end
