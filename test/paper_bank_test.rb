@@ -36,6 +36,34 @@ class PaperBankTest < Minitest::Test
 
   # --- the rules --------------------------------------------------------------------------------
 
+  def test_filter_uses_executable_side_and_counts_missing_leader_prices_separately
+    trades = [
+      trade(1, entry: quote("100", "100.26")),
+      trade(2, side: "short", entry: quote("99.74", "100")),
+      trade(3, entry: quote("100.25")),
+      trade(4, side: "short", entry: quote("99.75")),
+      trade(5, side: "short", entry: quote("110")),
+      trade(6, entry: quote("90"))
+    ].map { |item| item.merge("open_price" => "100", "unique_code" => item["sub_position_id"]) }
+    result = bank(trades + [trade(7), trade(8, entry: nil)])
+    assert_equal 7, result["trades_closed"]
+    filter = result.fetch("entry_filter")
+    assert_equal 4, filter["trades_closed"]
+    assert_equal({ "adverse_entry" => 2, "no_leader_entry" => 1, "no_entry_quote" => 1 }, filter["skipped"])
+    assert_equal 25, filter["max_adverse_bps"]
+  end
+
+  def test_filter_can_miss_profit_or_avoid_losses_and_reuses_freed_capacity
+    late = trade(1, exit: quote("110")).merge("open_price" => "99")
+    timely = trade(2, at: 61, exit: quote("95")).merge("open_price" => "100")
+    result = bank([late, timely], max_trader_share: "0.1")
+    assert_equal "1010.0", result["equity"]
+    assert_equal "995.0", result.dig("entry_filter", "equity")
+    assert_equal "-15.0", result.dig("entry_filter", "equity_delta")
+    assert_equal "10.0", bank([late.merge("exit_quote" => quote("90"))]).dig("entry_filter", "equity_delta")
+    assert_equal "0.0", bank([timely], fee_bps: 5).dig("entry_filter", "equity_delta")
+  end
+
   def test_a_copy_takes_a_tenth_of_the_bank_and_returns_what_the_market_gave
     result = bank([trade(1)])
     assert_equal ["1010.0", "0.01", "10.0", 1, 1], result.values_at("equity", "return", "realized_pnl", "trades_closed", "wins")
@@ -144,6 +172,7 @@ class PaperBankTest < Minitest::Test
       quote_events([confirmed], "110")
       result = Lab::PaperBankStore.new(@store).bank("test")
       assert_equal [1, "10.0", "1010.0"], result.values_at("trades_closed", "realized_pnl", "equity")
+      assert_equal "1010.0", result.dig("entry_filter", "equity")
       assert_equal %w[3], result["recent_closes"].map { |item| item["sub_position_id"] }
       # The screening that chose the trader also stored the name OKX showed for him.
       assert_equal [CHOSEN, "x"], result["by_trader"].first.values_at("unique_code", "nickname")
