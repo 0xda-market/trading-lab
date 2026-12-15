@@ -228,7 +228,12 @@ Leaders come from the `trading_lab.lead_watch_pinned` table (Market registers th
 - `GET /v1/watch/leaders/lag` returns `measured`, `unmeasured` and `clock_anomalies` openings with `min`, `median`, `p90` and `max` lag in seconds.
 - `GET /v1/watch/leaders/status` returns, per trader, the latest attempt and its outcome (`ok`, `error` or `full_page`), the last error, the number of open positions at the last complete read and `complete_read_age_seconds`. A running process is not a healthy observation: this is what tells a stale or failing trader from a quiet one.
 
-**Single writer.** Events are numbered by a sequence, which is not commit order. With several producers a consumer reading `id > after` could step past a row that has not committed yet, so run exactly one watcher. Parallel producers need serialized publication or an outbox with an acknowledged cursor first. The database-backed Trading Lab API and watcher coordinate public lead-trader requests using a PostgreSQL advisory lock. Standalone clients outside these two processes have their own limiters.
+**Position event ordering.** Watcher observations, confirmed closes and Prism pages acquire
+the same transaction advisory lock before any trader lock. A reader paging by `id > after`
+can see gaps from rolled-back transactions, but cannot skip a still-uncommitted lower ID
+from these producers. Keep one polling watcher because consecutive missing observations
+are counted in process memory. During rollout, stop old writers before mixing producers.
+The database-backed Trading Lab API and watcher coordinate public lead-trader requests using a PostgreSQL advisory lock. Standalone clients outside these two processes have their own limiters.
 
 ### Follow plan (paper, from your own budget)
 
