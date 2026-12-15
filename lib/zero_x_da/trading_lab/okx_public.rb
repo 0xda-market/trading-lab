@@ -13,7 +13,7 @@ module ZeroXDA
     # requests, sends no credentials and signs nothing, so it cannot place or cancel orders.
     class OkxPublic
       class Error < StandardError
-        attr_accessor :stage
+        attr_accessor :stage, :http_status
 
         # Never log OKX's arbitrary message or payload; only bounded, allowlisted diagnostics.
         def diagnostic
@@ -99,6 +99,9 @@ module ZeroXDA
         raise Error, "OKX responded with HTTP #{status}" unless status == 200
         raise Error, "OKX response is too large" if body.bytesize > MAX_BODY_BYTES # injected transports
         JSON.parse(body)
+      rescue Error => error
+        error.http_status = status
+        raise
       rescue JSON::ParserError
         raise Error, "OKX response is not JSON"
       end

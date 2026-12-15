@@ -431,3 +431,13 @@ infra runs the `weekly-digest` job that Market Bot's workload contract declares,
 rendered text and Market Bot's counts. Infra's relay runs on a best-effort schedule (often hours apart) and honours a
 request for 12 hours; if it has not answered within `wait_minutes`, the run ends with a warning and the request stays
 filed. Dispatching infra's **Relay jobs** runs it at once. See infra `docs/producer-jobs.md`.
+
+### Optional OKX failure reporting
+
+Set `TRADING_LAB_ERRORS_URL` to the verified HTTPS collector endpoint ending in
+`/v1/events`. Generate a dedicated random 32-byte hex secret for
+`TRADING_LAB_ERRORS_TOKEN` in the deployment secret store. Register only its
+SHA-256 hex digest under `0xda-market/trading-lab` in the collector's
+`INGEST_TOKEN_DIGESTS` project map. Never reuse the bot or service token.
+With no configuration the sender stays off. A single worker drops failed
+deliveries and excess events above 64 queued items. There are no retries.
