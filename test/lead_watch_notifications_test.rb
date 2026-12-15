@@ -691,9 +691,16 @@ class LeadWatchNotificationsTest < Minitest::Test
       path = "/v1/watch/recommendation-hides"
       assert_equal 401, call(writes, "PUT", "#{path}/#{CODE}", token: "wrong").first
       assert_equal 422, call(writes, "PUT", "#{path}/#{CODE}", owner: nil).first
-      assert_equal [200, true], call(writes, "PUT", "#{path}/#{CODE}").then { |status, doc| [status, doc.dig("data", "hidden")] }
+      assert_equal [200, true], call(writes, "PUT", "#{path}/#{CODE}", body: JSON.generate(label: "Alice’s candidate")).then { |status, doc| [status, doc.dig("data", "hidden")] }
       assert_equal [CODE], call(reads, "GET", path).last.dig("data", "hidden_traders").map { |row| row["unique_code"] }
       assert_empty call(reads, "GET", path, owner: BOB).last.dig("data", "hidden_traders")
+      assert_equal "Alice’s candidate", call(reads, "GET", path).last.dig("data", "hidden_traders", 0, "label")
+      assert_equal 200, call(reads, "DELETE", "#{path}/#{CODE}", owner: BOB).first
+      assert_equal [CODE], call(reads, "GET", path).last.dig("data", "hidden_traders").map { |row| row["unique_code"] }
+      2.times do
+        assert_equal [200, false], call(reads, "DELETE", "#{path}/#{CODE}").then { |status, doc| [status, doc.dig("data", "hidden")] }
+      end
+      assert_empty call(writes, "GET", path).last.dig("data", "hidden_traders")
       assert_empty @notes.subscriptions(ALICE)
     end
   end

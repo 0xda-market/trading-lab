@@ -165,27 +165,41 @@ module ZeroXDA
         owner = owner!(owner)
         @store.with do |db|
           db.exec_params(<<~SQL, [owner, @clock.call.iso8601(6)]).to_a
-            SELECT unique_code, hidden_until FROM #{S}.recommendation_hides
+            SELECT unique_code, label, hidden_until FROM #{S}.recommendation_hides
             WHERE owner_ref = $1 AND hidden_until > $2::timestamptz ORDER BY unique_code
           SQL
         end
       end
 
       # Retries during the active seven-day window do not extend the expiry.
-      def hide_recommendation(owner, code)
+      def hide_recommendation(owner, code, label: nil)
         owner = owner!(owner)
         raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(code.to_s)
 
+        label = label.to_s.strip
+        label = nil if label.empty?
+        raise ArgumentError, "label must be 1 to 64 printable characters" if label && !LABEL.match?(label)
+
         now = @clock.call
         @store.with do |db|
-          db.exec_params(<<~SQL, [owner, code, now.iso8601(6), (now + RECOMMENDATION_HIDE_SECONDS).iso8601(6)])
-            INSERT INTO #{S}.recommendation_hides AS current_hide (owner_ref, unique_code, hidden_until)
-            VALUES ($1, $2, $4::timestamptz)
-            ON CONFLICT (owner_ref, unique_code) DO UPDATE SET hidden_until = EXCLUDED.hidden_until
+          db.exec_params(<<~SQL, [owner, code, now.iso8601(6), (now + RECOMMENDATION_HIDE_SECONDS).iso8601(6), label])
+            INSERT INTO #{S}.recommendation_hides AS current_hide (owner_ref, unique_code, hidden_until, label)
+            VALUES ($1, $2, $4::timestamptz, $5)
+            ON CONFLICT (owner_ref, unique_code) DO UPDATE SET hidden_until = EXCLUDED.hidden_until, label = EXCLUDED.label
             WHERE current_hide.hidden_until <= $3::timestamptz
           SQL
         end
         { "unique_code" => code, "hidden" => true }
+      end
+
+      def restore_recommendation(owner, code)
+        owner = owner!(owner)
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(code.to_s)
+
+        @store.with do |db|
+          db.exec_params("DELETE FROM #{S}.recommendation_hides WHERE owner_ref = $1 AND unique_code = $2", [owner, code])
+        end
+        { "unique_code" => code, "hidden" => false }
       end
 
       # Subscribes `owner` to `unique_code`. The trader is read once from OKX first, so a trader

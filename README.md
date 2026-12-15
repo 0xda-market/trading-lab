@@ -253,9 +253,9 @@ A person (through a consumer such as the Telegram bot) can subscribe to a lead t
 
 - Private discovery clients use `PUT /v1/watch/recommendation-hides/{code}` and
   `GET /v1/watch/recommendation-hides` to share a seven-day recommendation hide across devices.
-  Both require the existing Lab bearer credential and the opaque `X-Trading-Watch-Owner`
+  `DELETE /v1/watch/recommendation-hides/{code}` restores eligibility without subscribing. All three require the existing Lab bearer credential and the opaque `X-Trading-Watch-Owner`
   derived server-side from the authenticated Market account. GET returns `data.hidden_traders`
-  with active `unique_code` and `hidden_until` values to exclude when selecting candidates.
+  with active `unique_code`, optional `label`, and `hidden_until` values to exclude when selecting candidates.
   Hiding does not modify subscriptions, signals, or the shared OKX leaderboard.
 
 - **Who.** Every call names an opaque owner in `X-Trading-Watch-Owner` (64 hex characters the consumer derives from its own user id, e.g. an HMAC); the lab never learns who it is. `GET /v1/watch/subscriptions` lists the owner's subscriptions with the trader's observation status, `PUT /v1/watch/subscriptions/<unique_code>` with `{"label": "..."}` subscribes or renames, and `DELETE` removes. Subscribing reads the trader once from OKX: a trader OKX answers `59269` for is refused (`422 trader_unobservable`), and the answer reports how many of its open positions OKX hides. An owner may hold 20 subscriptions and at most 50 distinct traders may be subscribed in all (`409 subscription_limit` or `watch_capacity`).

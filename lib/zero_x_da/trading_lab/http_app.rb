@@ -99,7 +99,7 @@ module ZeroXDA
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
         position_watch = %w[PUT DELETE].include?(route.first) && POSITION_WATCH_PATH.match(route.last)
         subscription = %w[PUT DELETE].include?(route.first) && WATCH_SUBSCRIPTION_PATH.match(route.last)&.captures&.first
-        hidden_code = route.first == "PUT" && RECOMMENDATION_HIDE_PATH.match(route.last)&.captures&.first
+        hidden_code = %w[PUT DELETE].include?(route.first) && RECOMMENDATION_HIDE_PATH.match(route.last)&.captures&.first
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         scorecard_code = route.first == "GET" && WATCH_TRADER_SCORECARD_PATH.match(route.last)&.captures&.first
         activity_code = route.first == "GET" && WATCH_TRADER_ACTIVITY_PATH.match(route.last)&.captures&.first
@@ -464,8 +464,18 @@ module ZeroXDA
 
         owner = env["HTTP_X_TRADING_WATCH_OWNER"]
         store = watch_notifications_store
-        data = code ? store.hide_recommendation(owner, code) : { "hidden_traders" => store.recommendation_hides(owner) }
-        reply(200, status: "ok", data: data)
+        case env["REQUEST_METHOD"]
+        when "GET"
+          reply(200, status: "ok", data: { "hidden_traders" => store.recommendation_hides(owner) })
+        when "DELETE"
+          reply(200, status: "ok", data: store.restore_recommendation(owner, code))
+        when "PUT"
+          raw = env.fetch("rack.input").read(MAX_QUERY_BYTES + 1).to_s
+          return reply(413, error: "payload_too_large") if raw.bytesize > MAX_QUERY_BYTES
+          doc = raw.empty? ? {} : JSON.parse(raw)
+          raise ArgumentError, "body may contain a label" unless doc.is_a?(Hash) && (doc.empty? || (doc.keys == ["label"] && doc["label"].is_a?(String)))
+          reply(200, status: "ok", data: store.hide_recommendation(owner, code, label: doc["label"]))
+        end
       end
 
       # One owner's subscriptions. The owner is an opaque reference (X-Trading-Watch-Owner, 64 hex)
