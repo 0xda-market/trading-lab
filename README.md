@@ -444,5 +444,11 @@ Set `TRADING_LAB_ERRORS_URL` to the verified HTTPS collector endpoint ending in
 `TRADING_LAB_ERRORS_TOKEN` in the deployment secret store. Register only its
 SHA-256 hex digest under `0xda-market/trading-lab` in the collector's
 `INGEST_TOKEN_DIGESTS` project map. Never reuse the bot or service token.
-With no configuration the sender stays off. A single worker drops failed
-deliveries and excess events above 64 queued items. There are no retries.
+With neither variable set the sender stays off. If either is set but the pair is
+rejected, the service logs once at boot that reporting is disabled, naming the
+variables but not their values. A single worker sends through `https_proxy`
+when one is set and drops failed deliveries (including any non-2xx answer) and
+events above 64 queued items, with no retries. Failures and drops are logged
+with only the exception class or HTTP status, at the 1st, 10th, 100th...
+occurrence. `context.status` is the status a synchronous request answers with;
+a queued copy job reports the same value although its caller received 202.

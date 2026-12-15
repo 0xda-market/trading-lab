@@ -54,7 +54,8 @@ class LeadersHTTPTest < Minitest::Test
     entered = Queue.new
     release = Queue.new
     @reporter.close
-    @reporter = ZeroXDA::TradingLab::ReplayErrors.new(capacity: 1) do
+    lines = Queue.new
+    @reporter = ZeroXDA::TradingLab::ReplayErrors.new(capacity: 1, log: ->(line) { lines << line }) do
       entered << true
       release.pop
       raise IOError
@@ -66,6 +67,11 @@ class LeadersHTTPTest < Minitest::Test
       entered.pop
       2.times { assert_equal 502, get.first }
     end
+    release.close
+    @reporter.close
+    logged = Array.new(lines.size) { lines.pop }
+    assert_equal ["trading-lab errors queue full: 1 events dropped so far",
+                  "trading-lab errors delivery failed: IOError (1 failed so far)"], logged
   ensure
     release.close
   end
@@ -189,6 +195,8 @@ class CopyReplayHTTPTest < Minitest::Test
     assert_equal %w[budget timeout], events.map { |event| event[:context][:error_class] }
     assert events.all? { |event| event[:context][:operation] == "copy_replay" }
     refute_match(/sensitive|9A8534AB09862774/, JSON.generate(events))
+  ensure
+    reporter&.close
   end
 
   def test_copies_the_real_positions_of_one_lead_trader
