@@ -251,6 +251,13 @@ An explicitly accepted plan is frozen (`position_watches.plan`): asking for the 
 
 A person (through a consumer such as the Telegram bot) can subscribe to a lead trader and be told when that trader opens a position. Trading Lab decides **whether** an opening is worth telling and keeps what was told; the consumer decides how and to whom. Trading Lab still never calls Telegram.
 
+- Private discovery clients use `PUT /v1/watch/recommendation-hides/{code}` and
+  `GET /v1/watch/recommendation-hides` to share a seven-day recommendation hide across devices.
+  Both require the existing Lab bearer credential and the opaque `X-Trading-Watch-Owner`
+  derived server-side from the authenticated Market account. GET returns `data.hidden_traders`
+  with active `unique_code` and `hidden_until` values to exclude when selecting candidates.
+  Hiding does not modify subscriptions, signals, or the shared OKX leaderboard.
+
 - **Who.** Every call names an opaque owner in `X-Trading-Watch-Owner` (64 hex characters the consumer derives from its own user id, e.g. an HMAC); the lab never learns who it is. `GET /v1/watch/subscriptions` lists the owner's subscriptions with the trader's observation status, `PUT /v1/watch/subscriptions/<unique_code>` with `{"label": "..."}` subscribes or renames, and `DELETE` removes. Subscribing reads the trader once from OKX: a trader OKX answers `59269` for is refused (`422 trader_unobservable`), and the answer reports how many of its open positions OKX hides. An owner may hold 20 subscriptions and at most 50 distinct traders may be subscribed in all (`409 subscription_limit` or `watch_capacity`).
 - **Watched.** The watcher reads its configured list and then every subscribed trader, earliest subscription first. Each list holds up to 50 codes and overlaps are read once, for at most 100 reads per cycle. The first recorded read for a trader establishes its baseline. Subscribing again does not reset that baseline. A position discovered after a gap must still pass the freshness checks.
 - **Freshness policy.** An opening is queued only if it names its instrument and side, carries OKX's open time, was seen at most 600 seconds after that time and at most 600 seconds after the trader's previous complete read. A hidden position, one first seen after an outage or a clock anomaly is recorded as an event but never announced.

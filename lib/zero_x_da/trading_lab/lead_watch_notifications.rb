@@ -31,6 +31,7 @@ module ZeroXDA
       # opening a quarter of an hour late would be the stale alert the policy exists to prevent.
       DELIVERY_WINDOW_SECONDS = 900
       MAX_SUBSCRIPTIONS_PER_OWNER = 20
+      RECOMMENDATION_HIDE_SECONDS = 7 * 24 * 60 * 60
       # A position stops being watched once it is closed, and also when the exchange never confirmed
       # the close (`close_unconfirmed` is final), so neither keeps a trader on the watcher's list.
       WATCHED_POSITION = "p.status NOT IN ('closed', 'close_unconfirmed')"
@@ -158,6 +159,33 @@ module ZeroXDA
           traders = Traders.dto(db, venue: "okx", codes: rows.map { |row| row.fetch("unique_code") })
           rows.map { |row| row.merge("trader" => traders.fetch(row.fetch("unique_code"))) }
         end
+      end
+
+      def recommendation_hides(owner)
+        owner = owner!(owner)
+        @store.with do |db|
+          db.exec_params(<<~SQL, [owner, @clock.call.iso8601(6)]).to_a
+            SELECT unique_code, hidden_until FROM #{S}.recommendation_hides
+            WHERE owner_ref = $1 AND hidden_until > $2::timestamptz ORDER BY unique_code
+          SQL
+        end
+      end
+
+      # Retries during the active seven-day window do not extend the expiry.
+      def hide_recommendation(owner, code)
+        owner = owner!(owner)
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(code.to_s)
+
+        now = @clock.call
+        @store.with do |db|
+          db.exec_params(<<~SQL, [owner, code, now.iso8601(6), (now + RECOMMENDATION_HIDE_SECONDS).iso8601(6)])
+            INSERT INTO #{S}.recommendation_hides AS current_hide (owner_ref, unique_code, hidden_until)
+            VALUES ($1, $2, $4::timestamptz)
+            ON CONFLICT (owner_ref, unique_code) DO UPDATE SET hidden_until = EXCLUDED.hidden_until
+            WHERE current_hide.hidden_until <= $3::timestamptz
+          SQL
+        end
+        { "unique_code" => code, "hidden" => true }
       end
 
       # Subscribes `owner` to `unique_code`. The trader is read once from OKX first, so a trader

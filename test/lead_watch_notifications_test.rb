@@ -684,6 +684,35 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_recommendation_hide_is_shared_by_account_not_by_client
+    with_database do
+      writes = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      reads = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      path = "/v1/watch/recommendation-hides"
+      assert_equal 401, call(writes, "PUT", "#{path}/#{CODE}", token: "wrong").first
+      assert_equal 422, call(writes, "PUT", "#{path}/#{CODE}", owner: nil).first
+      assert_equal [200, true], call(writes, "PUT", "#{path}/#{CODE}").then { |status, doc| [status, doc.dig("data", "hidden")] }
+      assert_equal [CODE], call(reads, "GET", path).last.dig("data", "hidden_traders").map { |row| row["unique_code"] }
+      assert_empty call(reads, "GET", path, owner: BOB).last.dig("data", "hidden_traders")
+      assert_empty @notes.subscriptions(ALICE)
+    end
+  end
+
+  def test_recommendation_hide_expires_at_seven_days_and_retries_do_not_extend_it
+    with_database do
+      now = T0
+      notes = Notes.new(@store, clock: -> { now })
+      notes.hide_recommendation(ALICE, CODE)
+      now = T0 + Notes::RECOMMENDATION_HIDE_SECONDS - 1
+      notes.hide_recommendation(ALICE, CODE)
+      assert_equal [CODE], notes.recommendation_hides(ALICE).map { |row| row["unique_code"] }
+      now += 1
+      assert_empty notes.recommendation_hides(ALICE)
+      notes.hide_recommendation(ALICE, CODE)
+      assert_equal [CODE], notes.recommendation_hides(ALICE).map { |row| row["unique_code"] }
+    end
+  end
+
   def test_http_view_for_subscriptions_notifications_and_acknowledgements
     okx = FakeOkx.new(OTHER => Lab::OkxLeadTraders::Error.new("OKX error 59269: This futures lead trader doesn't exist"))
     with_database(okx: okx) do

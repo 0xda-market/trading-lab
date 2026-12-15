@@ -51,6 +51,8 @@ module ZeroXDA
       SUBSCRIPTION_REPLAY_PATH = "/v1/watch/subscription-replay"
       WATCH_SUBSCRIPTIONS_PATH = "/v1/watch/subscriptions"
       WATCH_SUBSCRIPTION_PATH = %r{\A/v1/watch/subscriptions/((?:[0-9A-Za-z]{16}|[0-9]{18}))\z}
+      RECOMMENDATION_HIDES_PATH = "/v1/watch/recommendation-hides"
+      RECOMMENDATION_HIDE_PATH = %r{\A/v1/watch/recommendation-hides/([0-9A-Za-z]{16}|[0-9]{18})\z}
       WATCH_NOTIFICATIONS_PATH = "/v1/watch/notifications"
       PRISM_ACKS_PATH = "/v1/watch/prism-notifications/acks"
       WATCH_ACKS_PATH = "/v1/watch/notifications/acks"
@@ -97,6 +99,7 @@ module ZeroXDA
         job_id = route.first == "GET" && COPY_JOB_PATH.match(route.last)&.captures&.first
         position_watch = %w[PUT DELETE].include?(route.first) && POSITION_WATCH_PATH.match(route.last)
         subscription = %w[PUT DELETE].include?(route.first) && WATCH_SUBSCRIPTION_PATH.match(route.last)&.captures&.first
+        hidden_code = route.first == "PUT" && RECOMMENDATION_HIDE_PATH.match(route.last)&.captures&.first
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         scorecard_code = route.first == "GET" && WATCH_TRADER_SCORECARD_PATH.match(route.last)&.captures&.first
         activity_code = route.first == "GET" && WATCH_TRADER_ACTIVITY_PATH.match(route.last)&.captures&.first
@@ -107,9 +110,9 @@ module ZeroXDA
         known = [["POST", SUBSCRIPTION_REPLAY_PATH], ["GET", POSITION_WATCHES_PATH], ["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
-                 ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
+                 ["GET", RECOMMENDATION_HIDES_PATH], ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id
+        return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id || hidden_code
         # Public trader codes only, no owner. The service has no public route in production, so the Prism
         # scheduler on the same private network reads this without a credential of its own.
         return reply(200, status: "ok", data: { "traders" => research_targets.all }) if route.last == PRISM_TARGETS_PATH
@@ -178,6 +181,7 @@ module ZeroXDA
         return paper_bank(env["QUERY_STRING"].to_s) if route.last == BANK_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
         return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH, WATCH_POSITIONS_PATH].include?(route.last)
+        return watch_recommendation_hides(env, hidden_code) if hidden_code || route.last == RECOMMENDATION_HIDES_PATH
         return watch_subscriptions(env, subscription) if subscription || route.last == WATCH_SUBSCRIPTIONS_PATH
         return watch_notifications(env["QUERY_STRING"].to_s) if route.last == WATCH_NOTIFICATIONS_PATH
         return reply(200, status: "ok", data: watch_notifications_store.summary(summary_code)) if summary_code
@@ -453,6 +457,15 @@ module ZeroXDA
         pairs = URI.decode_www_form(raw_query)
         raise ArgumentError, "only instrument is accepted" unless pairs.size == 1 && pairs.first.first == "instrument"
         reply(200, status: "ok", data: @market_context.context(pairs.first.last))
+      end
+
+      def watch_recommendation_hides(env, code)
+        raise ArgumentError, "no query parameters are accepted" unless env["QUERY_STRING"].to_s.empty?
+
+        owner = env["HTTP_X_TRADING_WATCH_OWNER"]
+        store = watch_notifications_store
+        data = code ? store.hide_recommendation(owner, code) : { "hidden_traders" => store.recommendation_hides(owner) }
+        reply(200, status: "ok", data: data)
       end
 
       # One owner's subscriptions. The owner is an opaque reference (X-Trading-Watch-Owner, 64 hex)
