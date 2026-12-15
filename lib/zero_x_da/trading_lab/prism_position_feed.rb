@@ -48,7 +48,7 @@ module ZeroXDA
         raise ArgumentError, "invalid feed page" unless cursor.is_a?(Integer) && cursor >= after && rows.is_a?(Array) && rows.size <= 10 &&
           [true, false].include?(page["more"]) && (!page["more"] || cursor > after)
         @store.with do |db|
-          db.transaction do
+          publication_transaction(db) do
             next unless db.exec("SELECT seq FROM #{S}.prism_position_cursor FOR UPDATE").first.fetch("seq").to_i == after
             last = after
             rows.each do |row|

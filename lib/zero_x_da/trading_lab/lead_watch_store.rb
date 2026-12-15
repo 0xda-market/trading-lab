@@ -14,10 +14,7 @@ module ZeroXDA
     # What the watcher saw change in lead traders' open positions, how late it saw it and how
     # healthy each observation is. The events are append-only: an alert and its timing stay evidence.
     #
-    # Single writer. Rows are numbered by a sequence, which is not commit order: with several
-    # producers a consumer reading `id > after` could step past a row that has not committed
-    # yet. Run one watcher until publication is serialized or an outbox with an
-    # acknowledged cursor replaces this one.
+    # All position publishers serialize their database transactions before allocating IDs.
     class LeadWatchStore
       S = ResearchStore::SCHEMA
       KINDS = %w[baseline opened seen disappeared updated revealed closed].freeze
@@ -94,7 +91,7 @@ module ZeroXDA
         recorded = nil
         counts = nil
         @store.with do |db|
-          db.transaction do
+          publication_transaction(db) do
             db.exec_params("SELECT pg_advisory_xact_lock(hashtext($1))", ["lead_watch:#{unique_code}"])
             first_sight = !db.exec_params(
               "INSERT INTO #{S}.lead_watch_targets (unique_code, baselined_at) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING unique_code",
@@ -216,7 +213,7 @@ module ZeroXDA
         stamp = at.utc.iso8601(6)
         id = close.fetch("sub_position_id")
         @store.with do |db|
-          db.transaction do
+          publication_transaction(db) do
             db.exec_params("SELECT pg_advisory_xact_lock(hashtext($1))", ["lead_watch:#{unique_code}"])
             state = db.exec_params("SELECT * FROM #{S}.lead_position_states WHERE unique_code = $1 AND sub_position_id = $2 AND status = 'close_pending'",
                                    [unique_code, id]).first
@@ -461,6 +458,16 @@ module ZeroXDA
         DETAILS.each { |name| row[name] = last[name] }
         row["hidden"] = last.fetch("hidden") == "t"
         row
+      end
+
+      # A sequence alone lets a later commit advance a reader past an uncommitted ID.
+      # Acquire before any trader lock, including on multi-trader Prism pages. The two-key
+      # namespace is separate from the one-key trader and OKX throttle locks.
+      def publication_transaction(db)
+        db.transaction do
+          db.exec("SELECT pg_advisory_xact_lock(hashtext('trading_lab'), hashtext('lead_position_events'))")
+          yield
+        end
       end
 
       def insert(db, values)

@@ -5,6 +5,7 @@
 require "minitest/autorun"
 require "json"
 require "stringio"
+require "timeout"
 require_relative "../lib/zero_x_da/trading_lab/lead_watcher"
 require_relative "../lib/zero_x_da/trading_lab/http_app"
 
@@ -206,6 +207,45 @@ class LeadWatchTest < Minitest::Test
 
   def observe(positions, at, code: CODE, complete: true, misses: @misses ||= {})
     @watch.observe(code, positions, at, complete: complete, misses: misses)
+  end
+
+  def test_cursor_cannot_advance_past_an_uncommitted_event_for_another_trader
+    with_database do
+      inserted = Queue.new
+      release = Queue.new
+      # Pause the first real observation after sequence allocation, before commit.
+      @watch.define_singleton_method(:insert) do |db, values|
+        id = super(db, values)
+        inserted << db.backend_pid
+        release.pop
+        id
+      end
+      other = @store.independent_connection
+      reader = @store.independent_connection
+      second = nil
+      second_pid = other.with(&:backend_pid)
+      begin
+        first = Thread.new { observe([position(1)], T0 + 1) }
+        Timeout.timeout(5) do
+          first_pid = inserted.pop
+          second = Thread.new { Store.new(other).observe(OTHER, [position(2)], T0 + 2, complete: true, misses: {}) }
+          reader.with do |db|
+            until db.exec_params("SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked", [first_pid, second_pid]).first["blocked"] == "t"
+              flunk "later event committed before the first" unless second.alive?
+              sleep 0.01
+            end
+          end
+          assert_empty Store.new(reader).events
+        end
+      ensure
+        release.close
+        first&.value
+        second&.value
+      end
+      page = @watch.events(limit: 1)
+      assert_equal [CODE], page.map { |event| event["unique_code"] }
+      assert_equal [OTHER], @watch.events(after: page.first.fetch("id").to_i).map { |event| event["unique_code"] }
+    end
   end
 
   def test_records_a_baseline_then_an_opening_with_its_lag_then_a_confirmed_close
