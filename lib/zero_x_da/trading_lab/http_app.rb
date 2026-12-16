@@ -407,8 +407,8 @@ module ZeroXDA
         return reply(404, error: "subscription_not_found") unless row
         return reply(422, error: "insufficient_history") if data["days"] > row.fetch("replay_days").to_i
         to = [Time.parse(row.fetch("last_complete_read_at")), Time.now].min.utc
-        frames = LeadWatchStore.new(@store).replay_frames(code, data["budget"], to - data["days"] * 86400, to)
-        reply(200, status: "ok", data: { "frames" => frames })
+        replay = LeadWatchStore.new(@store).replay_frames(code, data["budget"], to - data["days"] * 86400, to)
+        reply(200, status: "ok", data: replay)
       end
 
       def trader_scorecard(code, raw_query)

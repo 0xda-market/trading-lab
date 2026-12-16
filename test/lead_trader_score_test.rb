@@ -40,6 +40,26 @@ class LeadTraderScoreTest < Minitest::Test
     assert_equal 14 * 86400, steps.sum
   end
 
+  def test_comparison_keeps_independent_balances_and_never_invents_a_follower_fill
+    measured = timed(entry_seen: T0 + 60, closed: T0 + 120, exit_seen: T0 + 120,
+                     entry: quote("101", "102"), exit: quote("110", "111"))
+    missing = timed(entry_seen: T0 + 180, closed: T0 + 240, exit_seen: T0 + 240, entry: nil)
+    rows = [measured, missing].each_with_index.map do |row, i|
+      row.merge("sub_position_id" => i.to_s, "instrument" => "BTC-USDT-SWAP")
+    end
+    from = T0
+    to = T0 + 86400
+    frames = Lab::SubscriptionReplay.frames(rows, "100", from, to)
+    last = frames.last
+    assert_equal ["101.98", 2, 0], last.values_at("leader_balance", "leader_closed", "leader_skipped")
+    assert_equal ["100.77431", 1, 1], last.values_at("cash", "closed", "skipped")
+    assert_equal({ "no_entry_quote" => 1 }, last["skipped_reasons"])
+    uniform = Lab::SubscriptionReplay.frames(rows, "100", from, to, uniform: true)
+    assert_equal frames.last, uniform.last
+    assert_equal 25, uniform.size
+    assert_equal (0..24).map { |i| (T0 + i * 3600).iso8601 }, uniform.map { |frame| frame["at"] }
+  end
+
   # --- the score ------------------------------------------------------------------------------
 
   def test_a_follower_enters_at_the_quote_he_could_have_had_crosses_the_spread_and_pays_fees

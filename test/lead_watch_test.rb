@@ -188,6 +188,12 @@ class LeadWatchTest < Minitest::Test
       assert_empty @watch.events
       2.times { reader.consume(0, page) }
       assert_equal %w[opened closed], @watch.events.map { |e| e.fetch("kind") }
+      replay = @watch.replay_frames(CODE, "100", T0, T0 + 86400)
+      last = replay.fetch("frames").last
+      assert_equal ["100.09", 1, 0], last.values_at("leader_balance", "leader_closed", "leader_skipped")
+      assert_equal ["100.0", 0, 1], last.values_at("cash", "closed", "skipped")
+      assert_equal({ "no_entry_quote" => 1 }, last.fetch("skipped_reasons"))
+      assert_equal ["100.09", "100.0"], replay.fetch("curve").last.values_at("leader_balance", "follower_balance")
       @store.with do |db|
         assert_equal %w[opened closed], db.exec("SELECT kind FROM trading_lab.lead_watch_notifications ORDER BY id").column_values(0)
       end

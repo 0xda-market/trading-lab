@@ -181,7 +181,11 @@ module ZeroXDA
         rows = @store.with do |db|
           db.exec_params(sql, [code, from.iso8601(6), to.iso8601(6)]).map { |row| trade(row) }
         end
-        SubscriptionReplay.frames(rows, budget, from, to)
+        { "frames" => SubscriptionReplay.frames(rows, budget, from, to),
+          "curve" => SubscriptionReplay.frames(rows, budget, from, to, uniform: true).map do |frame|
+            balance = frame.fetch("allocated").values.sum(BigDecimal(frame.fetch("cash"))) { |value| BigDecimal(value) }
+            { "at" => frame.fetch("at"), "follower_balance" => balance.to_s("F"), "leader_balance" => frame.fetch("leader_balance") }
+          end }
       end
 
       # The compact verdict of `unique_code` for a notification (see LeadTraderScore.summary).
@@ -354,7 +358,7 @@ module ZeroXDA
         JOIN #{S}.lead_position_events o ON o.unique_code = s.unique_code AND o.sub_position_id = s.sub_position_id AND o.kind = 'opened'
         LEFT JOIN #{S}.lead_event_quotes eq ON eq.event_id = o.id
         LEFT JOIN LATERAL (SELECT id, observed_at FROM #{S}.lead_position_events g WHERE g.unique_code = s.unique_code
-                           AND g.sub_position_id = s.sub_position_id AND g.kind = 'disappeared' ORDER BY id DESC LIMIT 1) d ON true
+                           AND g.sub_position_id = s.sub_position_id AND g.kind IN ('disappeared', 'closed') ORDER BY (g.kind = 'disappeared') DESC, id DESC LIMIT 1) d ON true
         LEFT JOIN #{S}.lead_event_quotes xq ON xq.event_id = d.id
         WHERE s.unique_code = $1 AND s.status = 'closed'
         ORDER BY s.exchange_closed_at, s.sub_position_id::numeric
