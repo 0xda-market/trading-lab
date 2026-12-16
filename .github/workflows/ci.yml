@@ -46,6 +46,7 @@ jobs:
           bundle exec ruby -Itest test/okx_lead_traders_test.rb
           bundle exec ruby -Itest test/okx_lead_traders_transport_test.rb
           bundle exec ruby -Itest test/leaders_http_test.rb
+          bundle exec ruby -Itest test/replay_errors_test.rb
           bundle exec ruby -Itest test/copy_replay_test.rb
           bundle exec ruby -Itest test/okx_positions_test.rb
           bundle exec ruby -Itest test/weekly_digest_test.rb

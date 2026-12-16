@@ -22,11 +22,62 @@ class LeadersHTTPTest < Minitest::Test
     end
     leaders = Lead.new(transport: transport, clock: -> { 0.0 }, sleeper: ->(_) {}, throttle: { lock: Mutex.new, last_request_at: nil })
     cache = ZeroXDA::TradingLab::LeaderboardCache.new(ttl_seconds: 60, max_entries: 2, clock: -> { @now })
-    @app = ZeroXDA::TradingLab::HTTPApp.new(token: "test-secret", leaders: leaders, leaders_cache: cache)
+    @app = ZeroXDA::TradingLab::HTTPApp.new(token: "test-secret", leaders: leaders, leaders_cache: cache, replay_errors: @reporter = ZeroXDA::TradingLab::ReplayErrors.new { |event| (@events ||= []) << event })
+  end
+
+  def teardown
+    @reporter.close
+  end
+
+  def test_reports_only_safe_leaderboard_fields
+    @upstream = [503, "private payload"]
+    @correlation = "0a18b69f-9bb1-42c0-a0cb-2afc12ab01be"
+    assert_equal 502, get.first
+    @reporter.close
+    event = @events.fetch(0)
+    assert_equal %i[context correlation_id error_id event_id full_text message observed_at project protocol_version severity source tags], event.keys.sort
+    assert_equal ["errors.v1", "0xda-market/trading-lab", @correlation], event.values_at(:protocol_version, :project, :correlation_id)
+    assert_equal ["leaderboard", 503, 502], event[:context].values_at(:operation, :upstream_status, :status)
+    refute_match(/private payload|test-secret|https:/, JSON.generate(event))
+  end
+
+  def test_rate_limit_rejects_non_uuid_correlation
+    @upstream = [429, ""]
+    @correlation = "540D011FDACCB47A"
+    assert_equal 503, get.first
+    @reporter.close
+    refute @events.first.key?(:correlation_id)
+    assert_equal "market.trading.okx.ratelimit", @events.first[:error_id]
+  end
+
+  def test_delivery_failure_and_full_queue_do_not_block_requests
+    entered = Queue.new
+    release = Queue.new
+    @reporter.close
+    lines = Queue.new
+    @reporter = ZeroXDA::TradingLab::ReplayErrors.new(capacity: 1, log: ->(line) { lines << line }) do
+      entered << true
+      release.pop
+      raise IOError
+    end
+    @app.instance_variable_set(:@replay_errors, @reporter)
+    @upstream = [502, ""]
+    Timeout.timeout(3) do
+      assert_equal 502, get.first
+      entered.pop
+      2.times { assert_equal 502, get.first }
+    end
+    release.close
+    @reporter.close
+    logged = Array.new(lines.size) { lines.pop }
+    assert_equal ["trading-lab errors queue full: 1 events dropped so far",
+                  "trading-lab errors delivery failed: IOError (1 failed so far)"], logged
+  ensure
+    release.close
   end
 
   def get(query = "", token: "test-secret", method: "GET")
-    status, headers, body = @app.call("REQUEST_METHOD" => method, "PATH_INFO" => "/v1/leaders/okx", "QUERY_STRING" => query,
+    status, headers, body = @app.call("HTTP_X_CORRELATION_ID" => @correlation, "REQUEST_METHOD" => method, "PATH_INFO" => "/v1/leaders/okx", "QUERY_STRING" => query,
                                       "HTTP_AUTHORIZATION" => "Bearer #{token}", "rack.input" => StringIO.new(""))
     [status, headers, JSON.parse(body.join)]
   end
@@ -125,6 +176,27 @@ class CopyReplayHTTPTest < Minitest::Test
     status, _, output = @app.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/v1/paper/copy-replays",
                                   "HTTP_AUTHORIZATION" => "Bearer #{token}", "rack.input" => StringIO.new(body))
     [status, JSON.parse(output.join)]
+  end
+
+  def test_quote_budget_and_timeout_are_distinct
+    events = []
+    reporter = ZeroXDA::TradingLab::ReplayErrors.new { |event| events << event }
+    @app.instance_variable_set(:@replay_errors, reporter)
+    @app.instance_variable_set(:@quotes, lambda do |*|
+      raise ZeroXDA::TradingLab::CopyQuotes::BudgetExceeded, "sensitive"
+    end)
+    request = JSON.generate(unique_code: POSITION.fetch("uniqueCode"))
+    assert_equal 422, post(request).first
+    @app.instance_variable_set(:@quotes, lambda do |*|
+      raise ZeroXDA::TradingLab::OkxPublic::TransientError.new("sensitive"), cause: Net::ReadTimeout.new
+    end)
+    assert_equal 502, post(request).first
+    reporter.close
+    assert_equal %w[budget timeout], events.map { |event| event[:context][:error_class] }
+    assert events.all? { |event| event[:context][:operation] == "copy_replay" }
+    refute_match(/sensitive|9A8534AB09862774/, JSON.generate(events))
+  ensure
+    reporter&.close
   end
 
   def test_copies_the_real_positions_of_one_lead_trader

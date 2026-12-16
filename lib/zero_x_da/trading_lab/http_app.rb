@@ -9,6 +9,7 @@ require_relative "okx_lead_traders"
 require_relative "leaderboard_cache"
 require_relative "copy_replay"
 require_relative "copy_quotes"
+require_relative "replay_errors"
 require_relative "copy_replay_jobs"
 require_relative "research_store"
 require_relative "research_targets"
@@ -73,7 +74,7 @@ module ZeroXDA
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
                      environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new, market_quotes: OkxQuotes.new,
-                     market_context: OkxMarketContext.new)
+                     market_context: OkxMarketContext.new, replay_errors: ReplayErrors.from_env)
         raise ArgumentError, "TRADING_LAB_SERVICE_TOKEN is required" if token.to_s.empty?
         @token = token.to_s
         # /health names the deployment target only when one was declared, so an operator can
@@ -90,6 +91,7 @@ module ZeroXDA
         @copies_cache = copies_cache
         @store = store
         @copy_jobs = copy_jobs
+        @replay_errors = replay_errors
       end
 
       def call(env)
@@ -188,14 +190,17 @@ module ZeroXDA
         return trader_scorecard(scorecard_code, env["QUERY_STRING"].to_s) if scorecard_code
         return trader_activity(activity_code, env["QUERY_STRING"].to_s) if activity_code
         return watch_prism(route.last, env) if [PRISM_NOTIFICATIONS_PATH, WATCH_JOURNAL_PATH].include?(route.last)
-        return leaders(env["QUERY_STRING"].to_s) if route.first == "GET"
+        correlation = env["HTTP_X_CORRELATION_ID"]
+        if route.first == "GET"
+          return observe_okx("leaderboard", correlation) { leaders(env["QUERY_STRING"].to_s) }
+        end
         raw = env.fetch("rack.input").read(MAX_BYTES + 1)
         return reply(413, error: "payload_too_large") if raw.bytesize > MAX_BYTES
         document = JSON.parse(raw)
-        return submit_copy_job(document, env["HTTP_X_TRADING_REPLAY_OWNER"]) if route.last == COPY_JOBS_PATH
+        return submit_copy_job(document, env["HTTP_X_TRADING_REPLAY_OWNER"], correlation) if route.last == COPY_JOBS_PATH
         return watch_decision(env, decision_id, document) if decision_id
         return watch_acknowledge(document, opening: route.last == PRISM_ACKS_PATH) if [WATCH_ACKS_PATH, PRISM_ACKS_PATH].include?(route.last)
-        return copy_replay(document) if route.last == COPY_PATH
+        return observe_okx("copy_replay", correlation) { copy_replay(document) } if route.last == COPY_PATH
         return reply(422, error: "invalid_request") unless document.is_a?(Hash) && document.key?("events") && (document.keys - %w[events options experiment]).empty?
         experiment = experiment(document)
         options = document.fetch("options", {})
@@ -225,6 +230,14 @@ module ZeroXDA
 
       private
 
+      def observe_okx(operation, correlation)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        yield
+      rescue OkxPublic::Error, CopyQuotes::BudgetExceeded => error
+        @replay_errors&.report(operation, correlation, started, error)
+        raise
+      end
+
       def validate_copy_document!(document)
         valid = document.is_a?(Hash) && document["unique_code"].is_a?(String) && (document.keys - %w[unique_code options experiment]).empty?
         raise ArgumentError, "invalid copy replay request" unless valid
@@ -233,15 +246,15 @@ module ZeroXDA
         CopyReplay.new(document.fetch("options", {}))
       end
 
-      def submit_copy_job(document, owner)
+      def submit_copy_job(document, owner, correlation)
         validate_copy_document!(document)
         key = JSON.generate([document["unique_code"], document.fetch("options", {}).sort, document["experiment"]])
-        job = @copy_jobs.submit(owner, key) { copy_job_result(document) }
+        job = @copy_jobs.submit(owner, key) { copy_job_result(document, correlation) }
         reply(202, status: "ok", data: job)
       end
 
-      def copy_job_result(document)
-        status, _, body = copy_replay(document)
+      def copy_job_result(document, correlation)
+        status, _, body = observe_okx("copy_replay", correlation) { copy_replay(document) }
         payload = JSON.parse(body.join)
         status == 200 ? { "data" => payload.fetch("data") } : { "error" => payload.fetch("error") }
       rescue ResearchStore::Unavailable

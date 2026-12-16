@@ -15,6 +15,8 @@ module ZeroXDA
     # high/low/close of every bar overlapping the holding interval, at the finest bar size
     # the request budget allows.
     class CopyQuotes
+      class BudgetExceeded < ArgumentError; end
+
       FILL_BAR = "1m"
       FILL_MS = OkxCandles::BARS.fetch(FILL_BAR)
       # A quiet instrument may skip a minute; past this many bars the quote counts as missing.
@@ -64,7 +66,7 @@ module ZeroXDA
       private
 
       def over_budget!
-        raise ArgumentError, "too many positions to quote in one replay; lower max_positions"
+        raise BudgetExceeded, "too many positions to quote in one replay; lower max_positions"
       end
 
       def fill_target(at_ms, delay_ms)
