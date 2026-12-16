@@ -713,10 +713,33 @@ class LeadWatchNotificationsTest < Minitest::Test
       now = T0 + Notes::RECOMMENDATION_HIDE_SECONDS - 1
       notes.hide_recommendation(ALICE, CODE)
       assert_equal [CODE], notes.recommendation_hides(ALICE).map { |row| row["unique_code"] }
+      assert_equal (T0 + Notes::RECOMMENDATION_HIDE_SECONDS).iso8601(3), notes.recommendation_hides(ALICE).first["hidden_until"]
       now += 1
       assert_empty notes.recommendation_hides(ALICE)
       notes.hide_recommendation(ALICE, CODE)
       assert_equal [CODE], notes.recommendation_hides(ALICE).map { |row| row["unique_code"] }
+      assert_equal (now + Notes::RECOMMENDATION_HIDE_SECONDS).iso8601(3), notes.recommendation_hides(ALICE).first["hidden_until"]
+    end
+  end
+
+  def test_recommendation_hides_are_capped_per_owner_and_expired_ones_are_deleted
+    with_database do
+      now = Time.now.utc.floor(3) # the HTTP app below reads the real clock
+      notes = Notes.new(@store, clock: -> { now })
+      codes = (1..Notes::MAX_RECOMMENDATION_HIDES_PER_OWNER).map { |index| format("%016X", index) }
+      codes.each { |code| notes.hide_recommendation(ALICE, code) }
+      error = assert_raises(Notes::Limit) { notes.hide_recommendation(ALICE, CODE) }
+      assert_equal "recommendation_hide_limit", error.message
+      notes.hide_recommendation(ALICE, codes.first)
+      notes.hide_recommendation(BOB, CODE)
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      assert_equal [409, "recommendation_hide_limit"], call(app, "PUT", "/v1/watch/recommendation-hides/#{CODE}").then { |status, doc| [status, doc["error"]] }
+
+      now += Notes::RECOMMENDATION_HIDE_SECONDS
+      notes.hide_recommendation(ALICE, CODE)
+      assert_equal [CODE], notes.recommendation_hides(ALICE).map { |row| row["unique_code"] }
+      rows = @store.with { |db| db.exec_params("SELECT count(*) FROM trading_lab.recommendation_hides WHERE owner_ref = $1", [ALICE]).first["count"] }
+      assert_equal "1", rows
     end
   end
 

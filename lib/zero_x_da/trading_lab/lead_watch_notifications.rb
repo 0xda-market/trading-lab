@@ -32,6 +32,8 @@ module ZeroXDA
       DELIVERY_WINDOW_SECONDS = 900
       MAX_SUBSCRIPTIONS_PER_OWNER = 20
       RECOMMENDATION_HIDE_SECONDS = 7 * 24 * 60 * 60
+      # Active hides one owner may hold; expired hides are deleted on that owner's next hide.
+      MAX_RECOMMENDATION_HIDES_PER_OWNER = 200
       # A position stops being watched once it is closed, and also when the exchange never confirmed
       # the close (`close_unconfirmed` is final), so neither keeps a trader on the watcher's list.
       WATCHED_POSITION = "p.status NOT IN ('closed', 'close_unconfirmed')"
@@ -164,10 +166,12 @@ module ZeroXDA
       def recommendation_hides(owner)
         owner = owner!(owner)
         @store.with do |db|
-          db.exec_params(<<~SQL, [owner, @clock.call.iso8601(6)]).to_a
+          db.exec_params(<<~SQL, [owner, @clock.call.iso8601(6)]).map do |row|
             SELECT unique_code, label, hidden_until FROM #{S}.recommendation_hides
             WHERE owner_ref = $1 AND hidden_until > $2::timestamptz ORDER BY unique_code
           SQL
+            row.merge("hidden_until" => Time.parse(row.fetch("hidden_until")).utc.iso8601(3))
+          end
         end
       end
 
@@ -182,12 +186,21 @@ module ZeroXDA
 
         now = @clock.call
         @store.with do |db|
-          db.exec_params(<<~SQL, [owner, code, now.iso8601(6), (now + RECOMMENDATION_HIDE_SECONDS).iso8601(6), label])
-            INSERT INTO #{S}.recommendation_hides AS current_hide (owner_ref, unique_code, hidden_until, label)
-            VALUES ($1, $2, $4::timestamptz, $5)
-            ON CONFLICT (owner_ref, unique_code) DO UPDATE SET hidden_until = EXCLUDED.hidden_until, label = EXCLUDED.label
-            WHERE current_hide.hidden_until <= $3::timestamptz
-          SQL
+          db.transaction do
+            db.exec_params("SELECT pg_advisory_xact_lock(hashtext($1))", ["lead_watch:recommendation_hides:#{owner}"])
+            # Once the owner's expired hides are gone, a remaining row is an active hide whose expiry stays.
+            db.exec_params("DELETE FROM #{S}.recommendation_hides WHERE owner_ref = $1 AND hidden_until <= $2::timestamptz",
+                           [owner, now.iso8601(6)])
+            active = db.exec_params("SELECT 1 FROM #{S}.recommendation_hides WHERE owner_ref = $1 AND unique_code = $2",
+                                    [owner, code]).ntuples.positive?
+            unless active
+              mine = Integer(db.exec_params("SELECT count(*) FROM #{S}.recommendation_hides WHERE owner_ref = $1", [owner]).first["count"], 10)
+              raise Limit, "recommendation_hide_limit" if mine >= MAX_RECOMMENDATION_HIDES_PER_OWNER
+
+              db.exec_params("INSERT INTO #{S}.recommendation_hides (owner_ref, unique_code, hidden_until, label) VALUES ($1, $2, $3::timestamptz, $4)",
+                             [owner, code, (now + RECOMMENDATION_HIDE_SECONDS).iso8601(6), label])
+            end
+          end
         end
         { "unique_code" => code, "hidden" => true }
       end
