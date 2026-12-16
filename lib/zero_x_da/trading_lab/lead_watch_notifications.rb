@@ -31,6 +31,9 @@ module ZeroXDA
       # opening a quarter of an hour late would be the stale alert the policy exists to prevent.
       DELIVERY_WINDOW_SECONDS = 900
       MAX_SUBSCRIPTIONS_PER_OWNER = 20
+      RECOMMENDATION_HIDE_SECONDS = 7 * 24 * 60 * 60
+      # Active hides one owner may hold; expired hides are deleted on that owner's next hide.
+      MAX_RECOMMENDATION_HIDES_PER_OWNER = 200
       # A position stops being watched once it is closed, and also when the exchange never confirmed
       # the close (`close_unconfirmed` is final), so neither keeps a trader on the watcher's list.
       WATCHED_POSITION = "p.status NOT IN ('closed', 'close_unconfirmed')"
@@ -158,6 +161,58 @@ module ZeroXDA
           traders = Traders.dto(db, venue: "okx", codes: rows.map { |row| row.fetch("unique_code") })
           rows.map { |row| row.merge("trader" => traders.fetch(row.fetch("unique_code"))) }
         end
+      end
+
+      def recommendation_hides(owner)
+        owner = owner!(owner)
+        @store.with do |db|
+          db.exec_params(<<~SQL, [owner, @clock.call.iso8601(6)]).map do |row|
+            SELECT unique_code, label, hidden_until FROM #{S}.recommendation_hides
+            WHERE owner_ref = $1 AND hidden_until > $2::timestamptz ORDER BY unique_code
+          SQL
+            row.merge("hidden_until" => Time.parse(row.fetch("hidden_until")).utc.iso8601(3))
+          end
+        end
+      end
+
+      # Retries during the active seven-day window do not extend the expiry.
+      def hide_recommendation(owner, code, label: nil)
+        owner = owner!(owner)
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(code.to_s)
+
+        label = label.to_s.strip
+        label = nil if label.empty?
+        raise ArgumentError, "label must be 1 to 64 printable characters" if label && !LABEL.match?(label)
+
+        now = @clock.call
+        @store.with do |db|
+          db.transaction do
+            db.exec_params("SELECT pg_advisory_xact_lock(hashtext($1))", ["lead_watch:recommendation_hides:#{owner}"])
+            # Once the owner's expired hides are gone, a remaining row is an active hide whose expiry stays.
+            db.exec_params("DELETE FROM #{S}.recommendation_hides WHERE owner_ref = $1 AND hidden_until <= $2::timestamptz",
+                           [owner, now.iso8601(6)])
+            active = db.exec_params("SELECT 1 FROM #{S}.recommendation_hides WHERE owner_ref = $1 AND unique_code = $2",
+                                    [owner, code]).ntuples.positive?
+            unless active
+              mine = Integer(db.exec_params("SELECT count(*) FROM #{S}.recommendation_hides WHERE owner_ref = $1", [owner]).first["count"], 10)
+              raise Limit, "recommendation_hide_limit" if mine >= MAX_RECOMMENDATION_HIDES_PER_OWNER
+
+              db.exec_params("INSERT INTO #{S}.recommendation_hides (owner_ref, unique_code, hidden_until, label) VALUES ($1, $2, $3::timestamptz, $4)",
+                             [owner, code, (now + RECOMMENDATION_HIDE_SECONDS).iso8601(6), label])
+            end
+          end
+        end
+        { "unique_code" => code, "hidden" => true }
+      end
+
+      def restore_recommendation(owner, code)
+        owner = owner!(owner)
+        raise ArgumentError, "unique_code is invalid" unless OkxLeadTraders::UNIQUE_CODE.match?(code.to_s)
+
+        @store.with do |db|
+          db.exec_params("DELETE FROM #{S}.recommendation_hides WHERE owner_ref = $1 AND unique_code = $2", [owner, code])
+        end
+        { "unique_code" => code, "hidden" => false }
       end
 
       # Subscribes `owner` to `unique_code`. The trader is read once from OKX first, so a trader
