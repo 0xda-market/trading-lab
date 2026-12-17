@@ -138,10 +138,11 @@ module ZeroXDA
         end
       end
 
-      def initialize(store, okx: OkxLeadTraders.new, clock: -> { Time.now.utc })
+      def initialize(store, okx: OkxLeadTraders.new, clock: -> { Time.now.utc }, quotes: nil)
         @store = store
         @okx = okx
         @clock = clock
+        @quotes = quotes
       end
 
       # The owner's subscriptions with what the watcher currently knows about each trader.
@@ -490,8 +491,57 @@ module ZeroXDA
 
         times = %w[last_seen_at exchange_closed_at].to_h { |key| [key, row[key] && Time.parse(row[key]).utc.iso8601(3)] }
         row.except("plan", "following").merge(times).merge(
-          "following" => row["following"] == "t", "plan" => row["plan"] && JSON.parse(row["plan"]), "market" => focus_market(row.fetch("instrument"))
+          "following" => row["following"] == "t", "plan" => row["plan"] && JSON.parse(row["plan"]), "market" => focus_market(row.fetch("instrument")),
+          "quote" => live_quote(row), "timeline" => position_timeline(row.fetch("unique_code"), row.fetch("sub_position_id"))
         )
+      end
+
+      TIMELINE_KINDS = %w[opened updated revealed disappeared closed].freeze
+
+      # What happened to the position, oldest first: the opening (with the quote the lab kept right after
+      # it, crossed on the side a taker pays), size changes, a reveal, a disappearance and the confirmed close.
+      def position_timeline(unique_code, sub_position_id)
+        rows = @store.with do |db|
+          db.exec_params(<<~SQL, [unique_code, sub_position_id]).to_a
+            SELECT e.id, e.kind, e.observed_at, e.exchange_opened_at, e.exchange_closed_at, e.side, e.size, e.previous_size,
+                   e.close_price, q.status AS quote_status, q.last AS quote_last, q.bid AS quote_bid, q.ask AS quote_ask
+            FROM #{S}.lead_position_events e
+            LEFT JOIN #{S}.lead_event_quotes q ON q.event_id = e.id
+            WHERE e.unique_code = $1 AND e.sub_position_id = $2 AND e.kind IN (#{TIMELINE_KINDS.map { |kind| "'#{kind}'" }.join(', ')})
+            ORDER BY e.id
+          SQL
+        end
+        rows.map { |event| timeline_entry(event) }
+      end
+
+      def timeline_entry(event)
+        kind = event.fetch("kind")
+        at = { "opened" => event["exchange_opened_at"], "closed" => event["exchange_closed_at"] }[kind] || event.fetch("observed_at")
+        entry = { "kind" => kind, "at" => Time.parse(at).utc.iso8601(3), "observed_at" => Time.parse(event.fetch("observed_at")).utc.iso8601(3) }
+        entry.merge!("size" => decimal_text(event["size"]), "previous_size" => decimal_text(event["previous_size"])) if kind == "updated"
+        entry["close_price"] = decimal_text(event["close_price"]) if kind == "closed"
+        entry["signal_price"] = signal_price(event) if kind == "opened"
+        entry
+      end
+
+      # The price a taker acting on the news could have had: ask for a long, bid for a short, last if the
+      # book side was empty. Nil when the lab kept no fresh quote.
+      def signal_price(event)
+        return unless event["quote_status"] == "fresh" && event["quote_last"]
+
+        decimal_text(event["side"] == "short" ? event["quote_bid"] || event["quote_last"] : event["quote_ask"] || event["quote_last"])
+      end
+
+      # The contract's public OKX ticker now (OkxQuotes), only while the position is still open.
+      def live_quote(row)
+        return unless @quotes && row["instrument"] && %w[open close_pending].include?(row["status"])
+
+        @quotes.quote(row.fetch("instrument"))
+      end
+
+      # Numbers as the store keeps them, like the rest of the status.
+      def decimal_text(value)
+        value&.to_s
       end
 
       def recent_channel_signal(instrument)
