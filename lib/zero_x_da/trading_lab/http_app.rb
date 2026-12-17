@@ -572,7 +572,7 @@ module ZeroXDA
 
       def watch_notifications_store
         raise ResearchStore::Unavailable, "no store" unless @store
-        LeadWatchNotifications.new(@store, okx: @leaders)
+        LeadWatchNotifications.new(@store, okx: @leaders, quotes: @market_quotes)
       end
 
       def whole(value, name)

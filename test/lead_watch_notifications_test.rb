@@ -65,6 +65,20 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  # The public ticker as OkxQuotes answers it, with every instrument it was asked for.
+  class TickerQuotes
+    attr_reader :asked
+
+    def initialize
+      @asked = []
+    end
+
+    def quote(instrument)
+      @asked << instrument
+      { "instrument" => instrument, "source" => "okx.market.tickers", "status" => "fresh", "last" => "102.5", "bid" => "102.4", "ask" => "102.6" }
+    end
+  end
+
   # Seeding twenty measured trades per test would bury what each test is about. A trader is
   # experienced unless a test says otherwise; the rule itself is tested on the real record below.
   module Experience
@@ -218,7 +232,12 @@ class LeadWatchNotificationsTest < Minitest::Test
       observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "100.0", leverage: "5.0", opened_at: @now - 56)], @now - 50)
       openings = @notes.pending.to_h { |item| [item.fetch("owner_ref"), item.fetch("id").to_i] }
       @notes.acknowledge(openings.values.map { |id| { "id" => id, "outcome" => "sent" } })
-      app = Lab::HTTPApp.new(token: "test-secret", store: @store)
+      opened_event = @store.with { |db| db.exec("SELECT id FROM trading_lab.lead_position_events WHERE kind = 'opened' AND sub_position_id = '7'").first.fetch("id") }
+      @watch.record_quotes({ opened_event => ["ETH-USDT-SWAP", { "status" => "fresh", "last" => "100.2", "bid" => "100.1", "ask" => "100.3",
+                                                                   "exchange_updated_at" => (@now - 49).iso8601(3), "fetched_at" => (@now - 49).iso8601(3) }] },
+                           fallback_at: @now)
+      ticker = TickerQuotes.new
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, market_quotes: ticker)
       call(app, "PUT", "/v1/watch/budget", body: { budget: "1000" }.to_json)
       first = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/accept").last.dig("data", "plan")
       assert_equal "go", first["verdict"]
@@ -232,6 +251,14 @@ class LeadWatchNotificationsTest < Minitest::Test
       status, body = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}")
       card = body.fetch("data")
       assert_equal [200, "open", "104.0", true, first], [status, card["status"], card["mark_price"], card["following"], card["plan"]]
+      assert_equal %w[okx.market.tickers 102.5], card.fetch("quote").values_at("source", "last"), "the live price is the public ticker, not the trader's mark"
+      assert_equal %w[ETH-USDT-SWAP], ticker.asked.uniq
+      assert_equal [["opened", "100.3"]], card.fetch("timeline").map { |entry| entry.values_at("kind", "signal_price") },
+                   "a long's price at the signal is the ask the lab kept right after the opening"
+      assert_equal (@now - 56).utc.iso8601(3), card.dig("timeline", 0, "at"), "the opening is dated by the exchange"
+      observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "104.0", leverage: "5.0", size: "2.5", opened_at: @now - 56)], @now - 35)
+      resized = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.dig("data", "timeline").last
+      assert_equal %w[updated 2.5 1.0], resized.values_at("kind", "size", "previous_size")
       assert_equal 404, call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}", owner: BOB).first, "another owner's opening is not found"
       bob = call(app, "GET", "/v1/watch/openings/#{openings[BOB]}", owner: BOB).last.fetch("data")
       assert_equal [false, nil], [bob["following"], bob["plan"]], "reading follows nothing"
@@ -242,8 +269,13 @@ class LeadWatchNotificationsTest < Minitest::Test
       assert_equal({ ALICE => openings[ALICE], BOB => openings[BOB] }, closes.to_h { |row| [row.fetch("owner_ref"), row.fetch("opening_notification_id")] },
                    "each owner's close names the opening that owner was told about")
       refute_equal openings[ALICE], openings[BOB]
+      asked = ticker.asked.size
       closed = call(app, "GET", "/v1/watch/openings/#{openings[ALICE]}").last.fetch("data")
       assert_equal %w[closed 103], closed.values_at("status", "close_price")
+      assert_nil closed["quote"], "a closed position asks the exchange for nothing"
+      assert_equal asked, ticker.asked.size
+      assert_equal %w[opened updated disappeared closed], closed.fetch("timeline").map { |entry| entry.fetch("kind") }
+      assert_equal ["103", closed.fetch("exchange_closed_at")], closed.fetch("timeline").last.values_at("close_price", "at")
       refute_nil closed["exchange_closed_at"]
       assert_empty call(app, "GET", "/v1/watch/budget").last.dig("data", "active_positions")
       assert_equal 200, call(app, "DELETE", "/v1/watch/openings/#{openings[ALICE]}/accept").first
