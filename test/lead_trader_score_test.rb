@@ -262,4 +262,80 @@ class LeadTraderScoreTest < Minitest::Test
       assert_equal 404, request.call("/v1/watch/traders/../scorecard").first
     end
   end
+
+  def closed_at(id, price, at)
+    { "sub_position_id" => id.to_s, "closed_at_ms" => at.to_i * 1000, "closed_at" => at.iso8601(3), "close_price" => price }
+  end
+
+  # Three trades: 1 BTC long closed first, 2 ETH short, 3 BTC short closed last.
+  def three_trades
+    okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1), open_position(2, instrument: "ETH-USDT-SWAP", side: "short"), open_position(3, side: "short")),
+                                     reading, reading] },
+                          { CODE => [[closed_at(1, "110", T0 + 200), closed_at(2, "90", T0 + 600), closed_at(3, "95", T0 + 900)]] })
+    lab = watcher(okx, ScriptedQuotes.new(%w[100 100 100 100]))
+    4.times { lab.cycle }
+  end
+
+  def test_a_traders_trades_come_newest_first_with_results_and_the_summary_of_what_the_filter_admits
+    with_database do
+      three_trades
+      page = @watch.trades_page(CODE, now: T0 + 3600)
+      assert_equal "trading-lab.trader-trades.v1", page["schema_version"]
+      assert_equal %w[3 2 1], page["trades"].map { |trade| trade["sub_position_id"] }
+      newest = page["trades"].first
+      assert_equal ["BTC-USDT-SWAP", "short", "0.05", "0.5", "10"], newest.values_at("instrument", "side", "trader_return", "trader_return_levered").push(newest.dig("stake", "leverage"))
+        .map { |value| value&.sub(/\.0+\z/, "") }
+      assert_equal 3, page.dig("summary", "trades_closed")
+      assert_nil page["next_before"]
+
+      btc = @watch.trades_page(CODE, now: T0 + 3600, instrument: "BTC")
+      assert_equal [%w[3 1], 2], [btc["trades"].map { |trade| trade["sub_position_id"] }, btc.dig("summary", "trades_closed")]
+      assert_equal %w[2], @watch.trades_page(CODE, now: T0 + 3600, instrument: "ETH-USDT-SWAP")["trades"].map { |trade| trade["sub_position_id"] }
+      assert_equal %w[3 2], @watch.trades_page(CODE, now: T0 + 3600, side: "short")["trades"].map { |trade| trade["sub_position_id"] }
+      recent = @watch.trades_page(CODE, now: T0 + (7 * 86_400) + 300, since: "7d")
+      assert_equal [%w[3 2], { "instrument" => nil, "side" => nil, "since" => "7d" }], [recent["trades"].map { |trade| trade["sub_position_id"] }, recent["filter"]]
+    end
+  end
+
+  def test_a_trade_okx_never_named_is_left_off_the_page_and_its_summary
+    with_database do
+      okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1), open_position(2, hidden: true, instrument: nil, side: nil)), reading, reading] },
+                            { CODE => [[closed_at(1, "110", T0 + 200), closed_at(2, "90", T0 + 600)]] })
+      lab = watcher(okx, ScriptedQuotes.new(%w[100 100 100 100]))
+      4.times { lab.cycle }
+      assert_equal 2, @watch.scorecard(CODE)["trades_closed"]
+      page = @watch.trades_page(CODE, now: T0 + 3600)
+      assert_equal [%w[1], 1], [page["trades"].map { |trade| trade["sub_position_id"] }, page.dig("summary", "trades_closed")]
+    end
+  end
+
+  def test_pages_continue_with_strictly_older_closes
+    with_database do
+      three_trades
+      first = @watch.trades_page(CODE, now: T0 + 3600, limit: 2)
+      assert_equal %w[3 2], first["trades"].map { |trade| trade["sub_position_id"] }
+      refute_nil first["next_before"]
+      rest = @watch.trades_page(CODE, now: T0 + 3600, limit: 2, before: Lab::LeadWatchStore.parse_trade_cursor(first["next_before"]))
+      assert_equal [%w[1], nil], [rest["trades"].map { |trade| trade["sub_position_id"] }, rest["next_before"]]
+      assert_equal 3, rest.dig("summary", "trades_closed"), "the summary covers the filter, not the page"
+    end
+  end
+
+  def test_the_trades_route_is_private_and_validated
+    with_database do
+      three_trades
+      app = Lab::HTTPApp.new(token: "test-secret", store: @store, market_quotes: ScriptedQuotes.new([]), clock: -> { T0 + 3600 })
+      request = lambda do |query = "", token = "test-secret"|
+        status, _, body = app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v1/watch/traders/#{CODE}/trades", "QUERY_STRING" => query,
+                                   "HTTP_AUTHORIZATION" => "Bearer #{token}", "rack.input" => StringIO.new(""))
+        [status, JSON.parse(body.join)]
+      end
+      status, body = request.call("instrument=BTC&side=short&since=30d")
+      assert_equal [200, %w[3], (T0 + 3600).utc.iso8601(6)], [status, body.dig("data", "trades").map { |trade| trade["sub_position_id"] }, body.dig("data", "observed_at")]
+      %w[x=1 side=up since=1y instrument=btc before=abc side=long&side=short].each do |query|
+        assert_equal 422, request.call(query).first, query
+      end
+      assert_equal 401, request.call("", "wrong").first
+    end
+  end
 end
