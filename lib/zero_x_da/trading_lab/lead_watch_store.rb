@@ -175,6 +175,45 @@ module ZeroXDA
         { "unique_code" => unique_code }.merge(LeadTraderScore.score(trades)).merge("open_positions" => open)
       end
 
+      TRADE_PERIODS = { "7d" => 7, "30d" => 30, "90d" => 90 }.freeze
+      TRADES_PAGE = 20
+
+      # One page of `unique_code`'s closed trades the lab saw open live, newest close first, with each
+      # trade's result and the aggregate of every trade the filter admits (not only this page).
+      # `instrument` is an OKX instrument ("MU-USDT-SWAP") or its base ("MU"); `side` is long or short;
+      # `since` one of TRADE_PERIODS, counted back from `now` by OKX's close time. `before` is the
+      # `next_before` of the previous page: the page then continues with strictly older closes, so a
+      # trade closed in between is neither repeated nor slipped into the middle.
+      def trades_page(unique_code, now:, instrument: nil, side: nil, since: nil, before: nil, limit: TRADES_PAGE)
+        rows = @store.with do |db|
+          sql, params = filtered_trades_sql(unique_code, instrument, side, since && now - TRADE_PERIODS.fetch(since) * 86_400)
+          db.exec_params(sql, params).map { |row| trade(row) }
+        end
+        score = LeadTraderScore.score(rows)
+        fee = BigDecimal(LeadTraderScore::FEE_BPS.to_s) / 10_000
+        newest = rows.map { |row| row.merge(LeadTraderScore.outcome(row, fee)) }.reverse
+        newest = newest.select { |row| (trade_cursor(row) <=> before) == -1 } if before
+        page = newest.first(limit)
+        follower = score.fetch("follower")
+        {
+          "schema_version" => "trading-lab.trader-trades.v1", "venue" => "OKX", "trader_code" => unique_code,
+          "filter" => { "instrument" => instrument, "side" => side, "since" => since },
+          "observed_at" => now.utc.iso8601(6),
+          "summary" => { "trades_closed" => score.fetch("trades_closed"), "trades_measured" => score.fetch("trades_measured"),
+                         "wins" => follower["wins"], "losses" => follower["losses"], "hit_rate" => follower["hit_rate"],
+                         "average_return" => follower["average_return"], "total_return" => follower["total_return"],
+                         "trader_average_return" => score.dig("leader", "average_return") },
+          "trades" => page.map { |row| page_trade(row) },
+          "next_before" => newest.size > limit ? format_cursor(trade_cursor(page.last)) : nil
+        }
+      end
+
+      # A page cursor: OKX's close time in microseconds and the position id, both digits.
+      def self.parse_trade_cursor(text)
+        match = /\A([0-9]{1,20})-([0-9]{1,24})\z/.match(text.to_s) or raise ArgumentError, "invalid before"
+        [Integer(match[1], 10), Integer(match[2], 10)]
+      end
+
       def replay_frames(code, budget, from, to)
         sql = TRADES_SQL.sub("ORDER BY s.exchange_closed_at",
                              "AND o.observed_at >= $2 AND d.observed_at <= $3 ORDER BY s.exchange_closed_at")
@@ -365,6 +404,46 @@ module ZeroXDA
       SQL
 
       private
+
+      def filtered_trades_sql(unique_code, instrument, side, cut)
+        params = [unique_code]
+        where = []
+        if instrument
+          params << instrument
+          where << (instrument.include?("-") ? "s.instrument = $#{params.size}" : "split_part(s.instrument, '-', 1) = $#{params.size}")
+        end
+        if side
+          params << side
+          where << "s.side = $#{params.size}"
+        end
+        if cut
+          params << cut.utc.iso8601(6)
+          where << "s.exchange_closed_at >= $#{params.size}"
+        end
+        clause = "WHERE s.unique_code = $1 AND s.status = 'closed'"
+        [TRADES_SQL.sub(clause, ([clause] + where).join(" AND ")), params]
+      end
+
+      def trade_cursor(row)
+        closed = Time.parse(row.fetch("exchange_closed_at").to_s)
+        [closed.to_i * 1_000_000 + closed.usec, Integer(row.fetch("sub_position_id"), 10)]
+      end
+
+      def format_cursor(cursor) = cursor.join("-")
+
+      def page_trade(row)
+        leverage = row["leverage"]
+        leader = row["leader_return"]
+        { "sub_position_id" => row.fetch("sub_position_id"), "instrument" => row["instrument"], "side" => row["side"],
+          "stake" => { "leverage" => decimal_text(leverage), "margin" => decimal_text(row["margin"]), "size" => decimal_text(row["size"]),
+                       "open_price" => decimal_text(row["open_price"]) },
+          "close_price" => decimal_text(row["close_price"]),
+          "exchange_opened_at" => row["exchange_opened_at"] && Time.parse(row["exchange_opened_at"].to_s).utc.iso8601(3),
+          "exchange_closed_at" => Time.parse(row.fetch("exchange_closed_at").to_s).utc.iso8601(3),
+          "held_seconds" => held_seconds(row["exchange_opened_at"], row.fetch("exchange_closed_at")),
+          "trader_return" => leader, "trader_return_levered" => leader && leverage && decimal_text(BigDecimal(leader) * BigDecimal(leverage.to_s), 6),
+          "follower_return" => row["follower_return"], "follower_unmeasured_reason" => row["unmeasured_reason"] }
+      end
 
       # Closed trades of `unique_code` (or of one position) as LeadTraderScore reads them.
       def trades(db, unique_code, sub_position_id = nil)

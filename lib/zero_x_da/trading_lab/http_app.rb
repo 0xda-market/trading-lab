@@ -60,6 +60,8 @@ module ZeroXDA
       WATCH_TRADER_SUMMARY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/summary\z}
       WATCH_TRADER_ACTIVITY_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/activity\z}
       WATCH_TRADER_SCORECARD_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/scorecard\z}
+      WATCH_TRADER_TRADES_PATH = %r{\A/v1/watch/traders/((?:[0-9A-Za-z]{16}|[0-9]{18}))/trades\z}
+      TRADES_INSTRUMENT = /\A[A-Z0-9]{1,20}(?:-[A-Z0-9]{1,20}){0,3}\z/
       PRISM_TARGETS_PATH = "/v1/watch/prism-targets"
       PRISM_NOTIFICATIONS_PATH = "/v1/watch/prism-notifications"
       FOLLOW_BUDGET_PATH = "/v1/watch/budget"
@@ -74,9 +76,10 @@ module ZeroXDA
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
                      environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new, market_quotes: OkxQuotes.new,
-                     market_context: OkxMarketContext.new, replay_errors: ReplayErrors.from_env)
+                     market_context: OkxMarketContext.new, replay_errors: ReplayErrors.from_env, clock: -> { Time.now.utc })
         raise ArgumentError, "TRADING_LAB_SERVICE_TOKEN is required" if token.to_s.empty?
         @token = token.to_s
+        @clock = clock
         # /health names the deployment target only when one was declared, so an operator can
         # tell a development origin from production before giving a bot its token.
         environment = DeployEnvironment.validate(environment)
@@ -104,6 +107,7 @@ module ZeroXDA
         hidden_code = %w[PUT DELETE].include?(route.first) && RECOMMENDATION_HIDE_PATH.match(route.last)&.captures&.first
         summary_code = route.first == "GET" && WATCH_TRADER_SUMMARY_PATH.match(route.last)&.captures&.first
         scorecard_code = route.first == "GET" && WATCH_TRADER_SCORECARD_PATH.match(route.last)&.captures&.first
+        trades_code = route.first == "GET" && WATCH_TRADER_TRADES_PATH.match(route.last)&.captures&.first
         activity_code = route.first == "GET" && WATCH_TRADER_ACTIVITY_PATH.match(route.last)&.captures&.first
         focus = route.first == "PUT" && FOCUS_PATH.match(route.last)
         cancelled = route.first == "DELETE" && FOCUS_PATH.match(route.last)&.then { |match| match[1] if match[2] == "accept" }
@@ -114,7 +118,7 @@ module ZeroXDA
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", RECOMMENDATION_HIDES_PATH], ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
-        return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || activity_code || decision_id || hidden_code
+        return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || trades_code || activity_code || decision_id || hidden_code
         # Public trader codes only, no owner. The service has no public route in production, so the Prism
         # scheduler on the same private network reads this without a credential of its own.
         return reply(200, status: "ok", data: { "traders" => research_targets.all }) if route.last == PRISM_TARGETS_PATH
@@ -188,6 +192,7 @@ module ZeroXDA
         return watch_notifications(env["QUERY_STRING"].to_s) if route.last == WATCH_NOTIFICATIONS_PATH
         return reply(200, status: "ok", data: watch_notifications_store.summary(summary_code)) if summary_code
         return trader_scorecard(scorecard_code, env["QUERY_STRING"].to_s) if scorecard_code
+        return trader_trades(trades_code, env["QUERY_STRING"].to_s) if trades_code
         return trader_activity(activity_code, env["QUERY_STRING"].to_s) if activity_code
         return watch_prism(route.last, env) if [PRISM_NOTIFICATIONS_PATH, WATCH_JOURNAL_PATH].include?(route.last)
         correlation = env["HTTP_X_CORRELATION_ID"]
@@ -415,6 +420,23 @@ module ZeroXDA
         raise ResearchStore::Unavailable, "no store" unless @store
         raise ArgumentError, "no query parameters are accepted" unless raw_query.empty?
         reply(200, status: "ok", data: LeadWatchStore.new(@store).scorecard(code))
+      end
+
+      # One page of the trader's closed trades, newest close first, filtered by instrument (or its base),
+      # side and period; `before` continues from the previous page's `next_before`.
+      def trader_trades(code, raw_query)
+        raise ResearchStore::Unavailable, "no store" unless @store
+        pairs = URI.decode_www_form(raw_query)
+        names = pairs.map(&:first)
+        raise ArgumentError, "only instrument, side, since and before are accepted" unless (names - %w[instrument side since before]).empty? && names.uniq.size == names.size
+        query = pairs.to_h
+        instrument = query["instrument"]
+        raise ArgumentError, "invalid instrument" if instrument && !TRADES_INSTRUMENT.match?(instrument)
+        raise ArgumentError, "side must be long or short" if query.key?("side") && !%w[long short].include?(query["side"])
+        raise ArgumentError, "since must be 7d, 30d or 90d" if query.key?("since") && !LeadWatchStore::TRADE_PERIODS.key?(query["since"])
+        before = query.key?("before") ? LeadWatchStore.parse_trade_cursor(query["before"]) : nil
+        data = LeadWatchStore.new(@store).trades_page(code, now: @clock.call, instrument: instrument, side: query["side"], since: query["since"], before: before)
+        reply(200, status: "ok", data: data)
       end
 
       # A trader's return over 7, 30 and 90 days and his latest position with its result (`windows=0`
