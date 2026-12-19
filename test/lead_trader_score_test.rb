@@ -297,6 +297,18 @@ class LeadTraderScoreTest < Minitest::Test
     end
   end
 
+  def test_a_trade_okx_never_named_is_left_off_the_page_and_its_summary
+    with_database do
+      okx = ScriptedOkx.new({ CODE => [reading, reading(open_position(1), open_position(2, hidden: true, instrument: nil, side: nil)), reading, reading] },
+                            { CODE => [[closed_at(1, "110", T0 + 200), closed_at(2, "90", T0 + 600)]] })
+      lab = watcher(okx, ScriptedQuotes.new(%w[100 100 100 100]))
+      4.times { lab.cycle }
+      assert_equal 2, @watch.scorecard(CODE)["trades_closed"]
+      page = @watch.trades_page(CODE, now: T0 + 3600)
+      assert_equal [%w[1], 1], [page["trades"].map { |trade| trade["sub_position_id"] }, page.dig("summary", "trades_closed")]
+    end
+  end
+
   def test_pages_continue_with_strictly_older_closes
     with_database do
       three_trades

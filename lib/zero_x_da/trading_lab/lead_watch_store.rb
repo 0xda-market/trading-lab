@@ -178,8 +178,9 @@ module ZeroXDA
       TRADE_PERIODS = { "7d" => 7, "30d" => 30, "90d" => 90 }.freeze
       TRADES_PAGE = 20
 
-      # One page of `unique_code`'s closed trades the lab saw open live, newest close first, with each
-      # trade's result and the aggregate of every trade the filter admits (not only this page).
+      # One page of `unique_code`'s closed trades the lab saw open live (with a known instrument and side),
+      # newest close first, with each trade's result and the aggregate of every trade the filter admits
+      # (not only this page).
       # `instrument` is an OKX instrument ("MU-USDT-SWAP") or its base ("MU"); `side` is long or short;
       # `since` one of TRADE_PERIODS, counted back from `now` by OKX's close time. `before` is the
       # `next_before` of the previous page: the page then continues with strictly older closes, so a
@@ -407,7 +408,8 @@ module ZeroXDA
 
       def filtered_trades_sql(unique_code, instrument, side, cut)
         params = [unique_code]
-        where = []
+        # A trade OKX never showed the instrument or side of cannot be named on a page.
+        where = ["s.instrument IS NOT NULL", "s.side IS NOT NULL"]
         if instrument
           params << instrument
           where << (instrument.include?("-") ? "s.instrument = $#{params.size}" : "split_part(s.instrument, '-', 1) = $#{params.size}")
