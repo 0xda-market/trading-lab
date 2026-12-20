@@ -22,6 +22,76 @@ bundle exec ruby bin/trading-lab replay examples/demo.jsonl
 
 The JSONL file contains synthetic data. Records are replayed in collection order, and a signal can fill only on a later tick.
 
+## Adaptive Leverage research (opt-in)
+
+The hypothesis is that the size of a bet can be adapted to its expected payoff and
+historical adverse movement, even when fewer than half the signals win. Leverage
+only amplifies exposure when the margin stays fixed. It does not improve the
+probability of a correct signal.
+
+Send `POST /v1/paper/copy-replays` (or the existing async copy replay job endpoint)
+with the usual service token and, for example:
+
+```json
+{"unique_code":"<OKX lead trader code>","options":{"pricing":"quotes","starting_cash":"100","trade_notional":"10","adaptive_leverage":true}}
+```
+
+The usual unlevered result is unchanged. The extra `adaptive_leverage` object
+contains independent simulated accounts with fixed 1x, 3x, 5x and 10x leverage
+and an adaptive account. All use the same eligible opportunities, reserve at
+most 10% of current equity as margin (also capped by trade_notional and
+max_exposure), and hold at most one position at a time; even an early exit
+does not admit overlapping signals. Entry fees must also fit available cash.
+The default paper bank and personal follow plans are unchanged.
+
+**Evidence.** Use the existing delayed follower fills and the complete,
+minute-aligned OKX trade-price candle path of USDT perpetual contracts.
+MAE and MFE are the adverse and favorable excursions relative to the follower
+entry, including the final executable exit. A missing fill, gap, coarser bar,
+unsupported contract or overlap is enumerated in coverage. This is retrospective
+coverage selection: missing future candles cannot be known at live entry.
+Incomplete observations are not evidence for leverage selection.
+
+For each opportunity, the adaptive rule uses only samples of the same trader,
+instrument and direction whose follower exit is strictly earlier than the new
+entry. All complete observations are used as research evidence regardless of
+whether the account traded them. Mean net return uses the original follower
+entry/exit after slippage and two notional-based fees, without leverage or stop.
+The 90th percentile of MAE is the nearest-rank statistic.
+
+| Rule (in priority order) | Leverage |
+| --- | --- |
+| Fewer than 20 samples | 1x (warmup) |
+| Mean net return <= 0 | skip |
+| At least 80 samples and MAE p90 <= 0.5% | 10x |
+| At least 40 samples and MAE p90 <= 1% | 5x |
+| MAE p90 <= 2% | 3x |
+| Otherwise | 1x |
+
+These are predeclared research thresholds; they are not calibrated signals or
+statistical guarantees. The response preserves the evidence available at each
+decision, leverage, margin, notional, excursions, PnL, fees and exit reason. A trade's
+`mae`/`mfe` cover that account's position through its modeled exit; `signal_mae`/`signal_mfe`
+cover the whole follower path, the observation the adaptive rule learns from.
+Compare equity, net PnL, win rate, profit factor, realized drawdown, skipped
+counts and modeled liquidation count. The experimental branches use an
+underlying 2% stop stressed at the adverse price of the candle (including
+slippage). A maintenance breach takes precedence with a fixed 0.5% maintenance
+proxy and full isolated margin loss plus entry fee; the close fee is absorbed
+into that loss. Otherwise closing fees are charged on absolute exit notional
+for both long and short. There is no margin replenishment.
+
+**Limitations.** This is an offline stress model, not an OKX execution or
+liquidation calculator. It uses trade-price candles, not mark prices, and does
+not include funding, venue-specific maintenance tiers, gaps between bars,
+contract lot rounding, actual Telegram delay or order book fills. A stop is
+stress-tested against the entire candle, not guaranteed to execute at its
+threshold. Drawdown in these new accounts is realized-only. No profitability
+claim should be made from these results alone. Next: store live entry context
+and executable quotes; use mark-price and funding data, validate contract tiers
+and intrabar stops, collect forward-only outcomes, test matched-risk portfolios
+and out-of-sample performance, then expose the experiment in Telegram.
+
 ## Private paper replay API
 
 ```sh

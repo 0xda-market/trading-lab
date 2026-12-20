@@ -65,4 +65,119 @@ class CopyReplayTest < Minitest::Test
     assert_raises(ArgumentError) { replay([{}] * 301) }
     assert_nil replay([])["win_rate"]
   end
+  # One-minute aligned, deterministic quote fixtures. The optional experiment
+  # is returned alongside the existing unlevered replay, without changing it.
+  def adaptive(rows, options = {})
+    positions = []
+    quotes = {}
+    rows.each_with_index do |(side, entry, finish, high, low, start), i|
+      at = start || (i + 1) * 120_000
+      prices = [entry, finish, high, low].map { |v| BigDecimal(v.to_s) }
+      e, f, h, l = prices
+      positions << position(i.to_s, side, e, f, at, at + 60_000)
+      quotes[i] = { "entry" => [at, e], "exit" => [at + 60_000, f],
+                    "path" => [[at, h, l, e]] }
+    end
+    settings = { "adaptive_leverage" => true, "starting_cash" => "100", "trade_notional" => "10",
+                 "fee_bps" => "0", "slippage_bps" => "0", "follower_delay_seconds" => 0 }.merge(options)
+    ZeroXDA::TradingLab::CopyReplay.call(positions, settings, { "mark_bar" => "1m", "quotes" => quotes })
+  end
+
+  def test_adaptive_short_payoff_and_excursions
+    result = adaptive([["short", 100, 99, 100.2, 98]])
+    experiment = result.fetch("adaptive_leverage")
+    assert_equal 1, experiment["coverage"]["opportunities"]
+    trade = experiment["banks"]["fixed_10x"]["trades"].first
+    assert_equal "1.0", trade["pnl"]
+    assert_equal "0.002", trade["mae"]
+    assert_equal "0.02", trade["mfe"]
+    assert_equal 1, experiment["banks"]["adaptive"]["trades"].first["leverage"]
+    refute experiment["model"]["funding_included"]
+  end
+
+  def test_adaptive_uses_only_strictly_earlier_same_side_outcomes
+    rows = Array.new(20) { ["short", 100, 99, 100.2, 98] }
+    rows << ["long", 100, 101, 102, 99.8]
+    rows << ["short", 100, 90, 100.2, 89]
+    result = adaptive(rows)["adaptive_leverage"]["banks"]["adaptive"]["trades"]
+    assert_equal 1, result[19]["leverage"]
+    assert_equal 0, result[20]["decision"]["sample_size"]
+    assert_equal 20, result[21]["decision"]["sample_size"]
+    assert_equal 3, result[21]["leverage"]
+    # Altering a current trade's future outcome cannot alter its leverage.
+    rows[-1] = ["short", 100, 110, 110, 99]
+    changed = adaptive(rows)["adaptive_leverage"]["banks"]["adaptive"]["trades"].last
+    assert_equal result.last["decision"], changed["decision"]
+    assert_equal "liquidation_proxy", adaptive([rows.last])["adaptive_leverage"]["banks"]["fixed_10x"]["trades"].first["exit_reason"]
+  end
+
+  def test_adaptive_skips_negative_expectancy_but_fixed_bank_trades
+    rows = Array.new(21) { ["long", 100, 99, 100, 99] }
+    banks = adaptive(rows)["adaptive_leverage"]["banks"]
+    assert_equal 20, banks["adaptive"]["closed"]
+    assert_equal 1, banks["adaptive"]["skipped"]["nonpositive_expectancy"]
+    assert_equal 21, banks["fixed_1x"]["closed"]
+  end
+
+  def test_adaptive_rejects_missing_paths_and_uses_same_opportunities
+    rows = [["short", 100, 99, 100, 99, 120_000], ["short", 100, 99, 100, 99, 120_000]]
+    experiment = adaptive(rows)["adaptive_leverage"]
+    assert_equal 1, experiment["coverage"]["excluded"]["overlapping_position"]
+    assert experiment["banks"].values.all? { |bank| bank["closed"] == 1 }
+
+    position = position("1", "long", "100", "101", 120_000, 180_000)
+    quotes = { "mark_bar" => "1m", "quotes" => { 0 => { "entry" => [120_000, BigDecimal("100")],
+                "exit" => [180_000, BigDecimal("101")], "path" => [] } } }
+    result = ZeroXDA::TradingLab::CopyReplay.call([position], { "adaptive_leverage" => true, "follower_delay_seconds" => 0 }, quotes)
+    assert_equal 1, result["adaptive_leverage"]["coverage"]["excluded"]["incomplete_minute_path"]
+    assert_equal 1, result["copied"]
+  end
+
+  def test_adaptive_fees_on_short_exit_notional_and_stop_stress
+    bank = adaptive([["short", 100, 99, 103, 98]], "fee_bps" => "10")["adaptive_leverage"]["banks"]["fixed_5x"]
+    trade = bank["trades"].first
+    assert_equal "stop_stress", trade["exit_reason"]
+    assert_equal "0.1015", trade["fees"]
+    assert_equal "-1.6015", trade["pnl"]
+    assert_raises(ArgumentError) { replay([], "adaptive_leverage" => true) }
+    assert_raises(ArgumentError) { replay([], "adaptive_leverage" => "true") }
+  end
+
+  def test_adaptive_raises_leverage_only_with_enough_earlier_small_excursions
+    rows = Array.new(81) { ["short", 100, 99, 100.2, 98] }
+    trades = adaptive(rows)["adaptive_leverage"]["banks"]["adaptive"]["trades"]
+    assert_equal 39, trades[39]["decision"]["sample_size"]
+    assert_equal 3, trades[39]["leverage"]
+    assert_equal 5, trades[40]["leverage"]
+    assert_equal 79, trades[79]["decision"]["sample_size"]
+    assert_equal 5, trades[79]["leverage"]
+    assert_equal 10, trades[80]["leverage"]
+    assert_equal "0.002", trades[80]["decision"]["mae_p90"]
+  end
+
+  def test_adaptive_bank_models_a_liquidation_as_the_full_margin
+    rows = Array.new(20) { ["short", 100, 99, 100.2, 98] }
+    rows << ["short", 100, 90, 140, 89]
+    bank = adaptive(rows)["adaptive_leverage"]["banks"]["adaptive"]
+    trade = bank["trades"].last
+    assert_equal 3, trade["leverage"]
+    assert_equal "liquidation_proxy", trade["exit_reason"]
+    assert_equal "-#{trade['margin']}", trade["pnl"]
+    assert_equal 1, bank["liquidation_proxies"]
+  end
+
+  def test_an_early_exit_reports_excursions_only_through_the_modeled_exit
+    at = 120_000
+    position = position("0", "long", BigDecimal("100"), BigDecimal("100"), at, at + 180_000)
+    path = [[at, BigDecimal("100.5"), BigDecimal("97"), BigDecimal("98")],
+            [at + 60_000, BigDecimal("160"), BigDecimal("80"), BigDecimal("100")],
+            [at + 120_000, BigDecimal("101"), BigDecimal("99"), BigDecimal("100")]]
+    quotes = { "mark_bar" => "1m", "quotes" => { 0 => { "entry" => [at, BigDecimal("100")],
+                                                          "exit" => [at + 180_000, BigDecimal("100")], "path" => path } } }
+    settings = { "adaptive_leverage" => true, "fee_bps" => "0", "slippage_bps" => "0", "follower_delay_seconds" => 0 }
+    trade = ZeroXDA::TradingLab::CopyReplay.call([position], settings, quotes)["adaptive_leverage"]["banks"]["fixed_1x"]["trades"].first
+    assert_equal "stop_stress", trade["exit_reason"]
+    assert_equal ["0.03", "0.005"], trade.values_at("mae", "mfe")
+    assert_equal ["0.2", "0.6"], trade.values_at("signal_mae", "signal_mfe")
+  end
 end
