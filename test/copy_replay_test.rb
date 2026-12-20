@@ -142,4 +142,27 @@ class CopyReplayTest < Minitest::Test
     assert_raises(ArgumentError) { replay([], "adaptive_leverage" => true) }
     assert_raises(ArgumentError) { replay([], "adaptive_leverage" => "true") }
   end
+
+  def test_adaptive_raises_leverage_only_with_enough_earlier_small_excursions
+    rows = Array.new(81) { ["short", 100, 99, 100.2, 98] }
+    trades = adaptive(rows)["adaptive_leverage"]["banks"]["adaptive"]["trades"]
+    assert_equal 39, trades[39]["decision"]["sample_size"]
+    assert_equal 3, trades[39]["leverage"]
+    assert_equal 5, trades[40]["leverage"]
+    assert_equal 79, trades[79]["decision"]["sample_size"]
+    assert_equal 5, trades[79]["leverage"]
+    assert_equal 10, trades[80]["leverage"]
+    assert_equal "0.002", trades[80]["decision"]["mae_p90"]
+  end
+
+  def test_adaptive_bank_models_a_liquidation_as_the_full_margin
+    rows = Array.new(20) { ["short", 100, 99, 100.2, 98] }
+    rows << ["short", 100, 90, 140, 89]
+    bank = adaptive(rows)["adaptive_leverage"]["banks"]["adaptive"]
+    trade = bank["trades"].last
+    assert_equal 3, trade["leverage"]
+    assert_equal "liquidation_proxy", trade["exit_reason"]
+    assert_equal "-#{trade['margin']}", trade["pnl"]
+    assert_equal 1, bank["liquidation_proxies"]
+  end
 end
