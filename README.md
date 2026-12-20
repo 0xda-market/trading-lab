@@ -70,7 +70,9 @@ The 90th percentile of MAE is the nearest-rank statistic.
 
 These are predeclared research thresholds; they are not calibrated signals or
 statistical guarantees. The response preserves the evidence available at each
-decision, leverage, margin, notional, excursions, PnL, fees and exit reason.
+decision, leverage, margin, notional, excursions, PnL, fees and exit reason. A trade's
+`mae`/`mfe` cover that account's position through its modeled exit; `signal_mae`/`signal_mfe`
+cover the whole follower path, the observation the adaptive rule learns from.
 Compare equity, net PnL, win rate, profit factor, realized drawdown, skipped
 counts and modeled liquidation count. The experimental branches use an
 underlying 2% stop stressed at the adverse price of the candle (including

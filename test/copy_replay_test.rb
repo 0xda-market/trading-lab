@@ -165,4 +165,19 @@ class CopyReplayTest < Minitest::Test
     assert_equal "-#{trade['margin']}", trade["pnl"]
     assert_equal 1, bank["liquidation_proxies"]
   end
+
+  def test_an_early_exit_reports_excursions_only_through_the_modeled_exit
+    at = 120_000
+    position = position("0", "long", BigDecimal("100"), BigDecimal("100"), at, at + 180_000)
+    path = [[at, BigDecimal("100.5"), BigDecimal("97"), BigDecimal("98")],
+            [at + 60_000, BigDecimal("160"), BigDecimal("80"), BigDecimal("100")],
+            [at + 120_000, BigDecimal("101"), BigDecimal("99"), BigDecimal("100")]]
+    quotes = { "mark_bar" => "1m", "quotes" => { 0 => { "entry" => [at, BigDecimal("100")],
+                                                          "exit" => [at + 180_000, BigDecimal("100")], "path" => path } } }
+    settings = { "adaptive_leverage" => true, "fee_bps" => "0", "slippage_bps" => "0", "follower_delay_seconds" => 0 }
+    trade = ZeroXDA::TradingLab::CopyReplay.call([position], settings, quotes)["adaptive_leverage"]["banks"]["fixed_1x"]["trades"].first
+    assert_equal "stop_stress", trade["exit_reason"]
+    assert_equal ["0.03", "0.005"], trade.values_at("mae", "mfe")
+    assert_equal ["0.2", "0.6"], trade.values_at("signal_mae", "signal_mfe")
+  end
 end

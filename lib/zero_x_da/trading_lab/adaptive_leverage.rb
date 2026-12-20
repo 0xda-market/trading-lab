@@ -85,17 +85,23 @@ module ZeroXDA
         sign = p[:long] ? 1 : -1
         entry = p[:open_price] * (1 + sign * @slippage)
         exit_price = p[:close_price] * (1 - sign * @slippage)
-        extremes = p[:path].map { |_, high, low, _| [sign * (high / entry - 1), sign * (low / entry - 1)].minmax }
         movement = sign * (exit_price / entry - 1)
+        mae, mfe = excursions(sign, entry, p[:path], exit_price)
         {
           index: index, id: position.fetch("sub_position_id").to_s,
           group: [position["instrument"], position["side"]], entry_at: p[:open_at], exit_at: p[:close_at],
           sign: sign, entry: entry, exit: exit_price,
-          mae: [ZERO, -extremes.map(&:first).min, -movement].max,
-          mfe: [ZERO, extremes.map(&:last).max, movement].max,
+          mae: mae, mfe: mfe,
           net_return: movement - @fee * (1 + exit_price / entry),
           path: p[:path]
         }
+      end
+
+      # Adverse and favorable excursions relative to entry over the candles held, including the exit itself.
+      def excursions(sign, entry, candles, exit_price)
+        moves = candles.flat_map { |_, high, low, _| [sign * (high / entry - 1), sign * (low / entry - 1)] }
+        moves << sign * (exit_price / entry - 1)
+        [[ZERO, -moves.min].max, [ZERO, moves.max].max]
       end
 
       # Thresholds are hypotheses, not fitted probabilities. Low win rate can
@@ -147,7 +153,10 @@ module ZeroXDA
           trades << { "sub_position_id" => s[:id], "instrument" => s[:group][0], "side" => s[:group][1],
                       "entry_at_ms" => s[:entry_at], "leader_exit_at_ms" => s[:exit_at],
                       "leverage" => lever, "margin" => num(margin), "notional" => num(margin * lever),
-                      "mae" => num(s[:mae]), "mfe" => num(s[:mfe]),
+                      # Excursions of this account's position through its modeled exit; signal_* cover the
+                      # whole follower path, the observation the adaptive rule learns from.
+                      "mae" => num(result[:mae]), "mfe" => num(result[:mfe]),
+                      "signal_mae" => num(s[:mae]), "signal_mfe" => num(s[:mfe]),
                       "pnl" => num(result[:pnl]), "fees" => num(result[:fees]),
                       "exit_reason" => result[:reason], "decision" => evidence }
         end
@@ -170,24 +179,28 @@ module ZeroXDA
         # No intrabar ordering is known: stress the stop at the adverse candle
         # extreme (including slippage), and detect a maintenance breach first.
         prices = s[:path].lazy.map { |_, high, low, _| (s[:sign].positive? ? low : high) * (1 - s[:sign] * @slippage) }
-        prices.chain([price]).each do |adverse|
+        held = s[:path].size
+        prices.chain([price]).each_with_index do |adverse, i|
           ratio = adverse / s[:entry]
           gross = notional * s[:sign] * (ratio - 1)
           close_fee = notional * ratio * @fee
           if margin + gross - close_fee <= notional * ratio * MAINTENANCE
-            return { pnl: -margin - entry_fee, fees: entry_fee, reason: "liquidation_proxy" }
+            mae, mfe = excursions(s[:sign], s[:entry], s[:path].first(i + 1), adverse)
+            return { pnl: -margin - entry_fee, fees: entry_fee, reason: "liquidation_proxy", mae: mae, mfe: mfe }
           end
           if s[:sign] * (ratio - 1) <= -STOP
             price = adverse
             reason = "stop_stress"
+            held = i + 1
             break
           end
         end
         ratio = price / s[:entry]
         close_fee = notional * ratio * @fee
         gross = notional * s[:sign] * (ratio - 1)
+        mae, mfe = excursions(s[:sign], s[:entry], s[:path].first(held), price)
         { pnl: [gross - close_fee, -margin].max - entry_fee,
-          fees: entry_fee + close_fee, reason: reason }
+          fees: entry_fee + close_fee, reason: reason, mae: mae, mfe: mfe }
       end
 
       def num(value)
