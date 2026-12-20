@@ -4,6 +4,7 @@
 
 require "bigdecimal"
 require "time"
+require_relative "adaptive_leverage"
 
 module ZeroXDA
   module TradingLab
@@ -23,7 +24,7 @@ module ZeroXDA
     class CopyReplay
       DEFAULTS = { "starting_cash" => "1000", "trade_notional" => "100", "fee_bps" => "10",
                    "slippage_bps" => "5", "max_exposure" => "1", "pricing" => "quotes",
-                   "follower_delay_seconds" => 5, "max_positions" => 100 }.freeze
+                   "follower_delay_seconds" => 5, "max_positions" => 100, "adaptive_leverage" => false }.freeze
       PRICINGS = %w[quotes leader].freeze
       MAX_POSITIONS = 300
       MAX_DELAY_SECONDS = 3600
@@ -49,6 +50,9 @@ module ZeroXDA
         @slippage = decimal(settings["slippage_bps"], "slippage_bps", zero: true) / 10_000
         @max_exposure = decimal(settings["max_exposure"], "max_exposure")
         @pricing = settings["pricing"]
+        @adaptive = settings["adaptive_leverage"]
+        raise ArgumentError, "adaptive_leverage must be boolean" unless [true, false].include?(@adaptive)
+        raise ArgumentError, "adaptive_leverage requires quotes pricing" if @adaptive && !quoted?
         @delay = integer(settings["follower_delay_seconds"], "follower_delay_seconds", 0..MAX_DELAY_SECONDS)
         @max_positions = integer(settings["max_positions"], "max_positions", 1..MAX_POSITIONS)
         raise ArgumentError, "pricing must be one of #{PRICINGS.join(', ')}" unless PRICINGS.include?(@pricing)
@@ -152,7 +156,7 @@ module ZeroXDA
 
         net = @cash - @initial
         wins = @trades.count { |trade| BigDecimal(trade["pnl"]).positive? }
-        {
+        result = {
           "model" => MODELS.fetch(@pricing),
           "pricing" => @pricing,
           "follower_delay_seconds" => quoted? ? @delay : nil,
@@ -178,6 +182,12 @@ module ZeroXDA
           "liquidated" => @trades.count { |trade| trade["liquidated"] },
           "trades" => @trades
         }
+        if @adaptive
+          result["adaptive_leverage"] = AdaptiveLeverage.new(initial: @initial, margin_cap: @notional, fee: @fee,
+                                                             slippage: @slippage, exposure_cap: @max_exposure)
+                                                      .call(positions, plans, quotes["mark_bar"])
+        end
+        result
       end
 
       private
