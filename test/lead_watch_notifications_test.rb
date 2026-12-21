@@ -222,6 +222,17 @@ class LeadWatchNotificationsTest < Minitest::Test
     end
   end
 
+  def test_paper_result_uses_observed_exit_side_and_frozen_costs
+    with_database do
+      plan = { "price" => "100", "notional" => "100", "side" => "long", "fee_bps_per_side" => 10, "slippage_bps_per_side" => 5 }
+      row = { "quote_status" => "fresh", "bid" => "110", "ask" => "111", "exit_at" => Time.now.utc.iso8601 }
+      assert_equal "9.685", @notes.send(:paper_result, row, plan)["net_usdt"]
+      assert_equal "-11.3165", @notes.send(:paper_result, row, plan.merge("side" => "short"))["net_usdt"]
+      assert_nil @notes.send(:paper_result, row.merge("quote_status" => "stale"), plan)
+      assert_nil @notes.send(:paper_result, row.except("bid"), plan)
+    end
+  end
+
   def test_a_living_card_reads_its_opening_keeps_its_plan_and_its_close_names_the_opening
     with_database do
       @now = Time.now.utc - 120
@@ -241,6 +252,12 @@ class LeadWatchNotificationsTest < Minitest::Test
       call(app, "PUT", "/v1/watch/budget", body: { budget: "1000" }.to_json)
       first = call(app, "PUT", "/v1/watch/openings/#{openings[ALICE]}/accept").last.dig("data", "plan")
       assert_equal "go", first["verdict"]
+
+      feed = call(app, "GET", "/v1/watch/paper-activity").last.dig("data", "items")
+      assert_equal [[openings[ALICE].to_s, true]], feed.map { |item| item.values_at("opening_id", "accepted") }
+      other = call(app, "GET", "/v1/watch/paper-activity", owner: BOB).last.dig("data", "items")
+      assert_equal [[openings[BOB].to_s, false]], other.map { |item| item.values_at("opening_id", "accepted") }
+      refute feed.first.key?("owner_ref")
 
       # The price moves and the budget changes: the plan the person acted on stays as it was.
       observe([position(7, instrument: "ETH-USDT-SWAP", open_price: "100.0", mark_price: "104.0", leverage: "5.0", opened_at: @now - 56)], @now - 40)

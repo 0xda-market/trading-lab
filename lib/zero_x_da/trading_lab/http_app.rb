@@ -64,6 +64,7 @@ module ZeroXDA
       TRADES_INSTRUMENT = /\A[A-Z0-9]{1,20}(?:-[A-Z0-9]{1,20}){0,3}\z/
       PRISM_TARGETS_PATH = "/v1/watch/prism-targets"
       PRISM_NOTIFICATIONS_PATH = "/v1/watch/prism-notifications"
+      PAPER_ACTIVITY_PATH = "/v1/watch/paper-activity"
       FOLLOW_BUDGET_PATH = "/v1/watch/budget"
       WATCH_JOURNAL_PATH = "/v1/watch/journal"
       FOCUS_PATH = %r{\A/v1/watch/openings/([1-9]\d{0,17})/(focus|accept)\z}
@@ -117,7 +118,7 @@ module ZeroXDA
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
                  ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", RECOMMENDATION_HIDES_PATH], ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
-                 ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
+                 ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", PAPER_ACTIVITY_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || trades_code || activity_code || decision_id || hidden_code
         # Public trader codes only, no owner. The service has no public route in production, so the Prism
         # scheduler on the same private network reads this without a credential of its own.
@@ -152,6 +153,9 @@ module ZeroXDA
           status = watch_notifications_store.opening_status(env["HTTP_X_TRADING_WATCH_OWNER"], opening_id)
           return reply(404, error: "opening_not_found") unless status
           return reply(200, status: "ok", data: status)
+        end
+        if route.last == PAPER_ACTIVITY_PATH
+          return reply(200, status: "ok", data: watch_notifications_store.paper_activity(env["HTTP_X_TRADING_WATCH_OWNER"]))
         end
         if route.last == FOLLOW_BUDGET_PATH
           watches = watch_notifications_store

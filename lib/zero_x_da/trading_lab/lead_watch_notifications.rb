@@ -474,6 +474,76 @@ module ZeroXDA
       # How a delivered opening stands now, for the card a person keeps: the trader's position (open, its
       # close being confirmed, closed with its price) and the latest market reading. Read only: it follows
       # nothing and plans nothing. Nil unless the opening was delivered to this owner.
+      # Only the owner's actual opening notifications are actionable. Never reconstruct
+      # a personal entry from the lead trader's price or from an unaccepted watch.
+      def paper_activity(owner)
+        rows = @store.with do |db|
+          db.exec_params(<<~SQL, [owner!(owner)]).to_a
+            WITH activity AS (
+              SELECT n.id, n.unique_code, e.sub_position_id, e.instrument, e.observed_at,
+                     p.side, p.status, p.exchange_closed_at, w.plan,
+                     row_number() OVER (PARTITION BY p.status = 'closed', w.plan IS NOT NULL
+                       ORDER BY p.exchange_closed_at DESC NULLS LAST, n.id DESC) AS rank
+              FROM #{S}.lead_watch_notifications n
+              JOIN #{S}.lead_position_events e ON e.id = n.event_id
+              JOIN #{S}.lead_position_states p ON p.unique_code = n.unique_code AND p.sub_position_id = e.sub_position_id
+              LEFT JOIN #{S}.position_watches w ON w.owner_ref = n.owner_ref AND w.unique_code = n.unique_code
+                AND w.sub_position_id = e.sub_position_id
+              WHERE n.owner_ref = $1 AND n.kind = 'opened' AND (p.status <> 'closed' OR w.plan IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM #{S}.cancelled_paper_acceptances c WHERE c.owner_ref = n.owner_ref
+                  AND c.unique_code = n.unique_code AND c.sub_position_id = e.sub_position_id)
+            )
+            SELECT a.*, q.status AS quote_status, q.bid, q.ask, d.observed_at AS exit_at
+            FROM activity a
+            LEFT JOIN LATERAL (
+              SELECT id, observed_at FROM #{S}.lead_position_events x WHERE a.status = 'closed'
+                AND x.unique_code = a.unique_code AND x.sub_position_id = a.sub_position_id
+                AND x.kind IN ('disappeared', 'closed')
+              ORDER BY (x.kind = 'disappeared') DESC, id DESC LIMIT 1
+            ) d ON true
+            LEFT JOIN #{S}.lead_event_quotes q ON q.event_id = d.id
+            WHERE a.rank <= 20
+            ORDER BY a.exchange_closed_at DESC NULLS FIRST, a.id DESC
+          SQL
+        end
+        { "items" => rows.map { |row| paper_item(row) } }
+      end
+
+      def paper_item(row)
+        plan = row["plan"] && JSON.parse(row["plan"])
+        item = row.slice("unique_code", "instrument", "side", "status").merge(
+          "opening_id" => row.fetch("id").to_s, "accepted" => !plan.nil?,
+          "observed_at" => Time.parse(row.fetch("observed_at")).utc.iso8601(3)
+        )
+        return item unless row["status"] == "closed"
+
+        item["closed_at"] = Time.parse(row["exchange_closed_at"]).utc.iso8601(3) if row["exchange_closed_at"]
+        item["result"] = paper_result(row, plan)
+        item
+      end
+      private :paper_item
+
+      # A fixed-size estimate at the observed executable side. Costs use the frozen
+      # plan assumptions on each leg. No fallback to the trader's close price.
+      def paper_result(row, plan)
+        return unless plan && row["quote_status"] == "fresh" && row["exit_at"] && %w[long short].include?(plan["side"])
+        short = plan["side"] == "short"
+        values = [plan["price"], plan["notional"], plan["fee_bps_per_side"], plan["slippage_bps_per_side"], row[short ? "ask" : "bid"]]
+        entry, size, fee, slip, exit_price = values.map { |value| BigDecimal(value.to_s, exception: false) }
+        return unless [entry, size, exit_price].all? { |v| v&.finite? && v.positive? } &&
+                      [fee, slip].all? { |v| v&.finite? && v >= 0 }
+
+        ratio = exit_price / entry
+        gross = size * (ratio - 1) * (short ? -1 : 1)
+        turnover = size * (1 + ratio)
+        fees = turnover * fee / 10_000
+        slippage = turnover * slip / 10_000
+        { "entry" => entry.to_s("F"), "exit" => exit_price.to_s("F"), "exit_at" => Time.parse(row["exit_at"]).utc.iso8601(3),
+          "fees" => fees.round(6).to_s("F"), "slippage" => slippage.round(6).to_s("F"),
+          "net_usdt" => (gross - fees - slippage).round(6).to_s("F") }
+      end
+      private :paper_result
+
       def opening_status(owner, id)
         row = @store.with do |db|
           db.exec_params(<<~SQL, [owner!(owner), id]).first
