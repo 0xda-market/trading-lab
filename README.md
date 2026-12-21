@@ -92,6 +92,49 @@ and executable quotes; use mark-price and funding data, validate contract tiers
 and intrabar stops, collect forward-only outcomes, test matched-risk portfolios
 and out-of-sample performance, then expose the experiment in Telegram.
 
+### Forward entry evidence
+
+The long-running `watch-leaders` process now also samples public OKX market context
+for new observed USDT perpetual openings. The collector reads the shared
+`lead_position_events` table, so direct OKX observations and openings projected
+from the Prism feed both qualify. Baselines, updates, hidden instruments and
+historical openings do not. It runs in a separate background thread and uses an
+independent database connection; it never delays the opening/close notification
+path. The existing immediate event quote and bank logic are unchanged.
+
+A pass reads up to 20 uncollected openings from the last 120 seconds, oldest
+first, and requests at most four distinct instruments. One refreshed ticker
+batch serves those instruments; market context uses the existing cached public
+client. It records bid/ask/last, source times, funding, 24-hour move, open
+interest and long/short account ratio, including the upstream status and
+unavailable sections. The worker sleeps 15 seconds between passes. This is a
+bounded best-effort sampler, not guaranteed coverage. Expired, unseen or
+uncollected events remain without a row; no later backfill is permitted. The
+one-shot watcher does not start the background sampler.
+
+Migration 023 adds append-only `trading_lab.lead_entry_contexts`, keyed by
+opening event ID. `collected_at` is when both responses were available to the
+collector; `recorded_at` is the database insertion time. The JSON payloads
+retain the quote and context fetch/source timestamps, which can differ (and
+the context can be cached). A strategy must use evidence only after it becomes
+available and validate the age of each feature and the executable quote at its
+own decision time. These samples do not prove an executable entry at the
+leader's price, original observation time or stale quote. Missing coverage and
+partial responses must be reported separately:
+
+```sql
+SELECT e.id, e.observed_at, e.instrument, c.collected_at, c.recorded_at,
+       c.quote, c.market_context
+FROM trading_lab.lead_position_events e
+LEFT JOIN trading_lab.lead_entry_contexts c ON c.event_id = e.id
+WHERE e.kind = 'opened' AND e.instrument LIKE '%-USDT-SWAP'
+ORDER BY e.observed_at, e.id;
+```
+
+This evidence is collected independently of the historical Adaptive Leverage
+experiment. It does not yet affect its decisions; a later forward replay needs
+fresh entry/exit quotes, price paths, funding and exchange-aware risk modeling.
+
 ## Private paper replay API
 
 ```sh

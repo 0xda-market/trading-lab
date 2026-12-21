@@ -178,6 +178,18 @@ def watch_leaders(argv)
   unless options[:once]
     require_relative "../lib/zero_x_da/trading_lab/okx_market_context"
     market = lab::OkxMarketContext.new
+    require_relative "../lib/zero_x_da/trading_lab/lead_entry_context"
+    entry_context = lab::LeadEntryContext.new(store.independent_connection, market: market)
+    evidence = Thread.new do
+      until stopping
+        begin
+          entry_context.collect
+        rescue StandardError => error
+          warn("lead entry context unavailable: #{error.class}: #{error.message}")
+        end
+        sleep(lab::LeadWatcher::MIN_INTERVAL_SECONDS) unless stopping
+      end
+    end
     # Slow market statistics must never delay polling positions or confirming a close.
     analytics = Thread.new do
       until stopping
@@ -205,7 +217,9 @@ def watch_leaders(argv)
 ensure
   stopping = true
   analytics&.kill
+  evidence&.kill
   analytics&.join
+  evidence&.join
 end
 
 # Read-only: replays the recent closed positions of the leaderboard's traders as a follower would have
