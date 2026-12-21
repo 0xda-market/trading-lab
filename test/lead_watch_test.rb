@@ -170,6 +170,102 @@ class LeadWatchTest < Minitest::Test
     yield
   end
 
+  def test_entry_context_is_forward_only_bounded_and_append_only
+    require_relative "../lib/zero_x_da/trading_lab/lead_entry_context"
+    with_database do
+      observe([position(1)], T0) # baseline
+      old = observe([position(1), position(2)], T0 + 1).first
+      fresh = observe([position(1), position(2), position(3)], T0 + 200).first
+      now = T0 + 205
+      quote_calls = []
+      context_calls = []
+      quotes = Object.new
+      quotes.define_singleton_method(:quotes) do |names, refresh:|
+        quote_calls << [names, refresh]
+        names.to_h { |name| [name, { "status" => "fresh", "bid" => "99", "ask" => "100", "fetched_at" => now.iso8601 }] }
+      end
+      market = Object.new
+      market.define_singleton_method(:context) do |name|
+        context_calls << name
+        { "instrument" => name, "status" => "partial", "funding" => nil,
+          "unavailable" => { "funding" => "upstream_rate_limited" }, "fetched_at" => now.iso8601 }
+      end
+      collector = Lab::LeadEntryContext.new(@store, market: market, quotes: quotes, clock: -> { now })
+      assert_equal 1, collector.collect
+      assert_equal 0, collector.collect
+      assert_equal [[["BTC-USDT-SWAP"], true]], quote_calls
+      assert_equal ["BTC-USDT-SWAP"], context_calls
+      @store.with do |db|
+        records = db.exec("SELECT * FROM trading_lab.lead_entry_contexts").to_a
+        assert_equal [fresh.fetch("id").to_s], records.map { |r| r.fetch("event_id") }
+        refute_equal old.fetch("id").to_s, records.first.fetch("event_id")
+        assert_equal "100", JSON.parse(records.first.fetch("quote")).fetch("ask")
+        assert_equal "partial", JSON.parse(records.first.fetch("market_context")).fetch("status")
+        assert_equal now, Time.parse(records.first.fetch("collected_at"))
+      end
+      assert_raises(Lab::ResearchStore::Unavailable) do
+        @store.with { |db| db.exec("DELETE FROM trading_lab.lead_entry_contexts") }
+      end
+    end
+  end
+
+  def test_entry_context_limits_instrument_requests_and_shares_one_snapshot_per_pass
+    require_relative "../lib/zero_x_da/trading_lab/lead_entry_context"
+    with_database do
+      observe([], T0)
+      instruments = %w[BTC BTC ETH SOL XRP ADA].map { |coin| "#{coin}-USDT-SWAP" }
+      observe(instruments.each_with_index.map { |name, index| position(index + 1, instrument: name) }, T0 + 1)
+      quote_calls = []
+      calls = []
+      quotes = Object.new
+      quotes.define_singleton_method(:quotes) do |names, refresh:|
+        quote_calls << names
+        names.to_h { |name| [name, { "status" => "fresh" }] }
+      end
+      market = Object.new
+      market.define_singleton_method(:context) do |name|
+        calls << name
+        { "instrument" => name, "status" => "ok" }
+      end
+      collector = Lab::LeadEntryContext.new(@store, market: market, quotes: quotes, clock: -> { T0 + 2 })
+      assert_equal 5, collector.collect
+      assert_equal 1, collector.collect
+      assert_equal 0, collector.collect
+      assert_equal [instruments.uniq.first(4), [instruments.last]], quote_calls
+      assert_equal instruments.uniq, calls
+    end
+  end
+
+  def test_prism_opening_is_eligible_but_capture_completing_after_window_is_not
+    require_relative "../lib/zero_x_da/trading_lab/prism_position_feed"
+    require_relative "../lib/zero_x_da/trading_lab/lead_entry_context"
+    with_database do
+      body = { "venue" => "OKX", "trader" => CODE, "position_id" => "1", "instrument" => "BTC-USDT-SWAP",
+               "observed_at" => (T0 + 2).iso8601, "previous_complete_at" => T0.iso8601,
+               "opened_at_ms" => (T0.to_i + 1) * 1000, "side" => "long", "size" => "1", "open_price" => "100" }
+      event = { "seq" => 1, "subject" => "okx/#{CODE}/1", "event" => "issued", "body" => body }
+      Lab::PrismPositionFeed.new(@store).consume(0, { "next_after" => 1, "events" => [event], "more" => false })
+      now = T0 + 3
+      quotes = Object.new
+      quotes.define_singleton_method(:quotes) do |names, refresh:|
+        names.to_h { |name| [name, { "status" => "unavailable", "reason" => "upstream_rate_limited" }] }
+      end
+      market = Object.new
+      market.define_singleton_method(:context) do |name|
+        now = T0 + 123
+        { "instrument" => name, "status" => "ok" }
+      end
+      collector = Lab::LeadEntryContext.new(@store, market: market, quotes: quotes, clock: -> { now })
+      assert_equal 0, collector.collect
+      assert_equal 0, @store.with { |db| db.exec("SELECT count(*) FROM trading_lab.lead_entry_contexts").first.fetch("count").to_i }
+      # Re-run before deadline with a partial quote; the projected opening is captured.
+      now = T0 + 4
+      market.define_singleton_method(:context) { |name| { "instrument" => name, "status" => "ok" } }
+      assert_equal 1, collector.collect
+      assert_equal "unavailable", @store.with { |db| db.exec("SELECT quote->>'status' AS status FROM trading_lab.lead_entry_contexts").first.fetch("status") }
+    end
+  end
+
   def test_prism_page_commits_open_and_close_once_with_the_cursor
     require_relative "../lib/zero_x_da/trading_lab/prism_position_feed"
     with_database do
