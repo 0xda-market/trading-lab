@@ -6,6 +6,33 @@ Deterministic, **paper-only** trade replay and research service for the existing
 **User interface:** the existing `0xda-market/webapp-core` hosted by `0xda-market/telegram-bot`; Trading Lab does not create a second UI.
 **Safety:** no live orders, account trading keys, wallet access, payment balance, exchange execution or production deployment.
 
+## Role in the Prism family (target architecture)
+
+Trading Lab is a product-domain consumer and a source of verified **paper**
+research results. It is not a provider publication transport or a Prism sibling
+router. See the [Prism ecosystem contract](https://github.com/aiaiaiai-org/prism/blob/master/docs/ecosystem.md).
+
+The target event flow is external observations (including public OKX evidence)
+or explicit client requests → Prism Signal → Prism Hub. Hub validates the
+authenticated actor and product scope, routes relevant trading evidence or
+requests to Trading Lab, and receives versioned product outcomes back. Trading
+Lab owns paper fills, costs, calculation rules, accepted plans and their
+provenance; actual execution and verified real-trade outcomes belong to the
+Market execution boundary and must never be inferred from watched-trader events,
+paper results or historical replay.
+
+Hub remains the only component orchestrator: it obtains account and operation
+authorization from AIS, routes presentation through Porter, and delegates
+outbound provider delivery to Publish. Trading Lab does not call Porter,
+Signal or Publish directly, select provider credentials, or perform social
+publication itself. A selected result delivered for publishing is distinct from
+execution evidence and remains explicitly labeled according to its source.
+Threads uses this target path first; migration of existing Telegram delivery
+and direct legacy market/feed paths is separate work. Current documented
+watchers, feed endpoints, Market consumers and Telegram UI are transitional,
+not proof that this target architecture is deployed. Existing interfaces remain
+in place until their replacement contracts and end-to-end tests land.
+
 ## Product direction
 
 Trading Lab should guide a person through a repeatable decision in Telegram first, then through the same decision in the Mini App and web. Before a paper entry, show the available price, the condition that invalidates the idea, and the planned loss at that exit in the user's currency, with costs and an allowance for worse execution. Let the person follow on paper, wait, or skip. After the exit, show what the follower could have earned after costs and which assumptions or missing observations affect the result.
@@ -432,7 +459,7 @@ Artifact ids are `trading-lab-lead-opening-<id>`, `trading-lab-lead-close-<id>` 
 
 The events table grows only when a position changes, a few rows per trader per day, so it needs no retention yet. **Not deployed.** A production watcher is a separate, reviewed workload (`market-trading-lab-lead-watcher`) with the same contract as the OKX collector; nothing here sends a notification.
 
-### Prism delivery and the paper journal
+### Prism delivery and the paper journal (current transitional path)
 
 The existing lead-watch outbox also has a versioned Prism view. The trusted Market consumer can fetch
 `GET /v1/watch/prism-notifications?limit=1..100` with the Trading Lab bearer token. Only pending fresh
