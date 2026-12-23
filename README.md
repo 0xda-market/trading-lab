@@ -12,10 +12,13 @@ Trading Lab is a product-domain consumer and a source of verified **paper**
 research results. It is not a provider publication transport or a Prism sibling
 router. See the [Prism ecosystem contract](https://github.com/aiaiaiai-org/prism/blob/master/docs/ecosystem.md).
 
-The target event flow is external observations (including public OKX evidence)
-or explicit client requests → Prism Signal → Prism Hub. Hub validates the
-authenticated actor and product scope, routes relevant trading evidence or
-requests to Trading Lab, and receives versioned product outcomes back. Trading
+In the target, Prism Hub owns the authenticated listener for external
+observations (including public OKX evidence) and explicit client actions. Hub
+authenticates the caller, invokes Prism Signal to normalize the input, routes
+relevant trading evidence or requests to Trading Lab, and receives versioned
+product outcomes back. Family service relays (`hub.v1`) go to Hub directly;
+when Trading Lab submits an observation or action for Prism processing, Hub
+invokes Signal for it. Trading
 Lab owns paper fills, costs, calculation rules, accepted plans and their
 provenance; actual execution and verified real-trade outcomes belong to the
 Market execution boundary and must never be inferred from watched-trader events,
