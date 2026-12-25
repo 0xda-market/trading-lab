@@ -36,7 +36,7 @@ module ZeroXDA
                    when "OKX rate limit reached" then "rate_limited"
                    else "unclassified"
                    end
-          { "stage" => %w[position_history fill_quotes mark_quotes].include?(stage) ? stage : "unknown", "reason" => reason }
+          { "stage" => %w[position_history fill_quotes mark_quotes mark_history funding_history].include?(stage) ? stage : "unknown", "reason" => reason }
         end
       end
       class RateLimited < Error; end

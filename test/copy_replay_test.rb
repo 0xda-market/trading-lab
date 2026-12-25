@@ -186,7 +186,7 @@ class CopyReplayTest < Minitest::Test
     finish = at + 120_000
     instrument = "BTC-USDT-SWAP"
     client = Object.new
-    client.define_singleton_method(:data) do |path, query, rows:|
+    client.define_singleton_method(:data) do |path, query, rows:, retry_transient:|
       if path == lab::OkxReplayHistory::MARK
         raise "wrong mark range" unless query["after"] == finish.to_s && query["before"] == (at - 1).to_s
         [at, at + 60_000].map do |time|
@@ -230,5 +230,64 @@ class CopyReplayTest < Minitest::Test
     assert_equal 1, funded_replay(rate: "").dig("coverage", "excluded", "invalid_funding")
     assert_raises(ArgumentError) { ZeroXDA::TradingLab::CopyReplay.new("mark_funding" => true) }
     assert_raises(ArgumentError) { ZeroXDA::TradingLab::CopyReplay.new("mark_funding" => "true") }
+  end
+
+  HISTORY = ZeroXDA::TradingLab::OkxReplayHistory
+
+  # A full history as OKX pages it, newest first; `skip` drops one minute.
+  def history_client(calls, skip: nil, settlements: [])
+    client = Object.new
+    client.define_singleton_method(:data) do |path, query, rows:, retry_transient:|
+      calls << [path, query]
+      last = Integer(query["after"])
+      if path == HISTORY::MARK
+        first = Integer(query["before"]) + 1
+        (first...last).step(60_000).reject { |at| at == skip }.reverse.map { |at| [at.to_s, "1", "1", "1", "1", "1"] }
+      else
+        settlements.select { |at| at < last }.sort.reverse.first(400).map do |at|
+          { "instId" => query["instId"], "fundingTime" => at.to_s, "realizedRate" => "0.0001" }
+        end
+      end
+    end
+    client
+  end
+
+  def test_history_pages_and_reads_overlapping_minutes_once
+    at = 1_800_000_000_000
+    calls = []
+    history = HISTORY.new(okx: history_client(calls, settlements: [at]))
+    assert_equal 250, history.call("BTC-USDT-SWAP", at, at + 250 * 60_000).fetch(:marks).size
+    assert_equal 3, calls.count { |path, _| path == HISTORY::MARK }
+    history.call("BTC-USDT-SWAP", at + 60_000, at + 260 * 60_000)
+    assert_equal 4, calls.count { |path, _| path == HISTORY::MARK }
+    history.call("ETH-USDT-SWAP", at, at + 60_000)
+    assert_equal 5, calls.count { |path, _| path == HISTORY::MARK }
+  end
+
+  def test_funding_pages_back_to_entry
+    at = 1_800_000_000_000
+    settlements = (0..450).map { |i| at + i * 60_000 }
+    history = HISTORY.new(okx: history_client([], settlements: settlements))
+    assert_equal settlements[1..449], history.call("BTC-USDT-SWAP", at, at + 450 * 60_000).fetch(:rates).keys.sort
+    history = HISTORY.new(okx: history_client([], settlements: settlements.drop(1)))
+    assert_equal :missing_funding, history.call("BTC-USDT-SWAP", at, at + 450 * 60_000)
+  end
+
+  def test_a_missing_minute_and_an_exceeded_budget_are_explicit
+    at = 1_800_000_000_000
+    history = HISTORY.new(okx: history_client([], skip: at + 150 * 60_000, settlements: [at]))
+    2.times { assert_equal :missing_mark, history.call("BTC-USDT-SWAP", at, at + 250 * 60_000) }
+    history = HISTORY.new(okx: history_client([], settlements: [at]), budget: 2)
+    assert_raises(ZeroXDA::TradingLab::CopyQuotes::BudgetExceeded) { history.call("BTC-USDT-SWAP", at, at + 250 * 60_000) }
+  end
+
+  def test_history_retries_a_transient_failure_and_names_its_stage
+    lab = ZeroXDA::TradingLab
+    at = 1_800_000_000_000
+    attempts = 0
+    okx = lab::OkxPublic.new(throttle: { lock: Mutex.new, last_request_at: nil }, min_interval: 0, sleeper: ->(_) {},
+                             transport: ->(_) { attempts += 1; [503, ""] })
+    error = assert_raises(lab::OkxPublic::TransientError) { HISTORY.new(okx: okx).call("BTC-USDT-SWAP", at, at + 60_000) }
+    assert_equal [2, "mark_history"], [attempts, error.diagnostic["stage"]]
   end
 end

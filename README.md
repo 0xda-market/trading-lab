@@ -147,8 +147,9 @@ The top-level unlevered replay and default v1 do not fetch these histories.
 - Check `coverage.excluded` for missing or invalid marks, funding or unknown
   instruments. Empty history cannot prove zero funding. Unreported gaps within
   a returned funding series cannot be detected from timestamps alone.
-  Upstream failures abort the request. A separate 120-page budget caps history
-  requests per replay. Reduce max_positions if exceeded. Prefer async jobs.
+  OKX keeps about three months of settled rates, so older positions are excluded.
+  A transient failure is retried once, then aborts the request. A separate
+  120-page budget caps history requests per replay. Reduce max_positions if exceeded. Prefer async jobs.
 
 ### Forward entry evidence
 
