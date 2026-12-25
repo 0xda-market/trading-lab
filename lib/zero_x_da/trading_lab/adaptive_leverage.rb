@@ -21,7 +21,8 @@ module ZeroXDA
         @initial, @margin_cap, @fee, @slippage, @exposure_cap = initial, margin_cap, fee, slippage, exposure_cap
       end
 
-      def call(positions, plans, mark_bar)
+      def call(positions, plans, mark_bar, history: nil)
+        @with_history = !history.nil?
         excluded = Hash.new(0)
         samples = positions.each_with_index.filter_map do |position, i|
           plan = plans[i]
@@ -36,7 +37,12 @@ module ZeroXDA
             excluded[reason] += 1
             next
           end
-          sample(position, plan, i)
+          data = history&.call(position.fetch("instrument"), plan[:open_at], plan[:close_at])
+          if data.is_a?(Symbol)
+            excluded[data.to_s] += 1
+            next
+          end
+          sample(position, plan, i, data)
         end.sort_by { |s| [s[:entry_at], s[:index]] }
 
         # Identical opportunity set for every bank, even if a stop frees margin
@@ -50,19 +56,19 @@ module ZeroXDA
           end
         end
         decisions = selected.map do |s|
-          history = samples.select { |past| past[:group] == s[:group] && past[:exit_at] < s[:entry_at] }
-          [s, decision(history)]
+          prior = samples.select { |past| past[:group] == s[:group] && past[:exit_at] < s[:entry_at] }
+          [s, decision(prior)]
         end
         banks = LEVERAGES.to_h { |lever| ["fixed_#{lever}x", bank(decisions, lever)] }
         banks["adaptive"] = bank(decisions, nil)
         {
-          "version" => "adaptive_leverage_v1", "paper_only" => true,
+          "version" => history ? "adaptive_leverage_v2" : "adaptive_leverage_v1", "paper_only" => true,
           "coverage" => { "positions" => positions.size, "complete_paths" => samples.size,
                           "opportunities" => selected.size, "excluded" => excluded },
           "model" => { "margin_share" => num(MARGIN_SHARE), "margin_cap" => num(@margin_cap),
                        "stop_underlying" => num(STOP), "maintenance_proxy" => num(MAINTENANCE),
                        "fee_rate" => num(@fee), "slippage_rate" => num(@slippage),
-                       "funding_included" => false, "mark_price_included" => false,
+                       "funding_included" => !history.nil?, "mark_price_included" => !history.nil?,
                        "drawdown_basis" => "realized_only",
                        "training" => "same instrument and side; strictly earlier follower exits" },
           "banks" => banks
@@ -81,10 +87,14 @@ module ZeroXDA
         end
       end
 
-      def sample(position, p, index)
+      def sample(position, p, index, data)
         sign = p[:long] ? 1 : -1
         entry = p[:open_price] * (1 + sign * @slippage)
         exit_price = p[:close_price] * (1 - sign * @slippage)
+        payments = {}
+        data&.fetch(:rates)&.each do |at, rate|
+          payments[at] = -sign * rate * data[:marks].fetch(at)[:open] / entry
+        end
         movement = sign * (exit_price / entry - 1)
         mae, mfe = excursions(sign, entry, p[:path], exit_price)
         {
@@ -92,7 +102,8 @@ module ZeroXDA
           group: [position["instrument"], position["side"]], entry_at: p[:open_at], exit_at: p[:close_at],
           sign: sign, entry: entry, exit: exit_price,
           mae: mae, mfe: mfe,
-          net_return: movement - @fee * (1 + exit_price / entry),
+          marks: data && data[:marks], payments: payments,
+          net_return: movement + payments.values.sum - @fee * (1 + exit_price / entry),
           path: p[:path]
         }
       end
@@ -132,6 +143,7 @@ module ZeroXDA
         equity = peak = @initial
         drawdown = ZERO
         trades = []
+        funding_total = ZERO
         skipped = Hash.new(0)
         decisions.each do |s, evidence|
           lever = fixed || evidence.fetch("leverage")
@@ -147,6 +159,7 @@ module ZeroXDA
             next
           end
           result = settle(s, margin, lever)
+          funding_total += result[:funding]
           equity += result.fetch(:pnl)
           peak = [peak, equity].max
           drawdown = [drawdown, (peak - equity) / peak].max
@@ -159,16 +172,19 @@ module ZeroXDA
                       "signal_mae" => num(s[:mae]), "signal_mfe" => num(s[:mfe]),
                       "pnl" => num(result[:pnl]), "fees" => num(result[:fees]),
                       "exit_reason" => result[:reason], "decision" => evidence }
+          trades.last["funding_pnl"] = num(result[:funding]) if s[:marks]
         end
         wins = trades.count { |t| BigDecimal(t["pnl"]).positive? }
         gains = trades.sum { |t| [BigDecimal(t["pnl"]), ZERO].max }
         losses = trades.sum { |t| [-BigDecimal(t["pnl"]), ZERO].max }
-        { "equity" => num(equity), "net_pnl" => num(equity - @initial), "closed" => trades.size,
+        summary = { "equity" => num(equity), "net_pnl" => num(equity - @initial), "closed" => trades.size,
           "wins" => wins, "win_rate" => trades.empty? ? nil : num(BigDecimal(wins) / trades.size),
           "profit_factor" => losses.zero? ? nil : num(gains / losses),
           "max_drawdown_realized" => num(drawdown),
           "liquidation_proxies" => trades.count { |t| t["exit_reason"] == "liquidation_proxy" },
           "skipped" => skipped, "trades" => trades }
+        summary["funding_pnl"] = num(funding_total) if @with_history
+        summary
       end
 
       def settle(s, margin, lever)
@@ -179,14 +195,25 @@ module ZeroXDA
         # No intrabar ordering is known: stress the stop at the adverse candle
         # extreme (including slippage), and detect a maintenance breach first.
         prices = s[:path].lazy.map { |_, high, low, _| (s[:sign].positive? ? low : high) * (1 - s[:sign] * @slippage) }
+        funding = ZERO
         held = s[:path].size
         prices.chain([price]).each_with_index do |adverse, i|
           ratio = adverse / s[:entry]
-          gross = notional * s[:sign] * (ratio - 1)
-          close_fee = notional * ratio * @fee
-          if margin + gross - close_fee <= notional * ratio * MAINTENANCE
+          risk_ratio = ratio
+          if s[:marks]
+            if i < s[:path].size
+              at = s[:path][i][0]
+              funding += notional * s[:payments].fetch(at, ZERO)
+              mark = s[:marks].fetch(at)
+              risk_ratio = mark.fetch(s[:sign].positive? ? :low : :high) / s[:entry]
+            else
+              # The closing fill has no held candle or settlement.
+              risk_ratio = nil
+            end
+          end
+          if risk_ratio && margin + funding + notional * s[:sign] * (risk_ratio - 1) <= notional * risk_ratio * (MAINTENANCE + @fee)
             mae, mfe = excursions(s[:sign], s[:entry], s[:path].first(i + 1), adverse)
-            return { pnl: -margin - entry_fee, fees: entry_fee, reason: "liquidation_proxy", mae: mae, mfe: mfe }
+            return { funding: funding, pnl: -margin - entry_fee, fees: entry_fee, reason: "liquidation_proxy", mae: mae, mfe: mfe }
           end
           if s[:sign] * (ratio - 1) <= -STOP
             price = adverse
@@ -199,7 +226,7 @@ module ZeroXDA
         close_fee = notional * ratio * @fee
         gross = notional * s[:sign] * (ratio - 1)
         mae, mfe = excursions(s[:sign], s[:entry], s[:path].first(held), price)
-        { pnl: [gross - close_fee, -margin].max - entry_fee,
+        { funding: funding, pnl: [gross + funding - close_fee, -margin].max - entry_fee,
           fees: entry_fee + close_fee, reason: reason, mae: mae, mfe: mfe }
       end
 

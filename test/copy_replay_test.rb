@@ -180,4 +180,53 @@ class CopyReplayTest < Minitest::Test
     assert_equal ["0.03", "0.005"], trade.values_at("mae", "mfe")
     assert_equal ["0.2", "0.6"], trade.values_at("signal_mae", "signal_mfe")
   end
+  def funded_replay(side: "long", rate: "0.001", mark_low: "100", trade_low: "100", missing: nil)
+    lab = ZeroXDA::TradingLab
+    at = 1_800_000_000_000
+    finish = at + 120_000
+    instrument = "BTC-USDT-SWAP"
+    client = Object.new
+    client.define_singleton_method(:data) do |path, query, rows:|
+      if path == lab::OkxReplayHistory::MARK
+        raise "wrong mark range" unless query["after"] == finish.to_s && query["before"] == (at - 1).to_s
+        [at, at + 60_000].map do |time|
+          [time.to_s, "100", "100", mark_low, "100", missing == :mark ? "0" : "1"]
+        end
+      else
+        raise "wrong funding range" unless query["after"] == finish.to_s
+        next [] if missing == :funding
+        [at + 60_000, at].map do |time|
+          { "instId" => instrument, "fundingTime" => time.to_s, "realizedRate" => rate, "fundingRate" => "0.9" }
+        end
+      end
+    end
+    price = BigDecimal("100")
+    path = [at, at + 60_000].map { |time| [time, price, BigDecimal(trade_low), price] }
+    quotes = { "mark_bar" => "1m", "quotes" => { 0 => { "entry" => [at, price], "exit" => [finish, price], "path" => path } } }
+    settings = { "adaptive_leverage" => true, "mark_funding" => true, "starting_cash" => "100",
+                 "trade_notional" => "10", "fee_bps" => "0", "slippage_bps" => "0", "follower_delay_seconds" => 0 }
+    lab::CopyReplay.new(settings).call([position("1", side, price, price, at, finish)], quotes,
+                                       history: lab::OkxReplayHistory.new(okx: client)).fetch("adaptive_leverage")
+  end
+
+  def test_realized_funding_direction_and_boundary
+    long = funded_replay
+    assert_equal "adaptive_leverage_v2", long.fetch("version")
+    assert_equal "-0.1", long.dig("banks", "fixed_10x", "net_pnl")
+    assert_equal "0.1", funded_replay(side: "short").dig("banks", "fixed_10x", "funding_pnl")
+    assert_equal "0.1", funded_replay(rate: "-0.001").dig("banks", "fixed_10x", "net_pnl")
+    assert_equal "0.0", funded_replay(trade_low: "97").dig("banks", "fixed_10x", "funding_pnl")
+  end
+
+  def test_mark_can_liquidate_without_trade_stop_and_missing_history_is_explicit
+    result = funded_replay(mark_low: "89")
+    assert_equal 1, result.dig("banks", "fixed_10x", "liquidation_proxies")
+    assert_equal "0.0", result.dig("banks", "fixed_10x", "funding_pnl")
+    assert_equal 0, result.dig("banks", "fixed_1x", "liquidation_proxies")
+    assert_equal 1, funded_replay(missing: :mark).dig("coverage", "excluded", "invalid_mark")
+    assert_equal 1, funded_replay(missing: :funding).dig("coverage", "excluded", "missing_funding")
+    assert_equal 1, funded_replay(rate: "").dig("coverage", "excluded", "invalid_funding")
+    assert_raises(ArgumentError) { ZeroXDA::TradingLab::CopyReplay.new("mark_funding" => true) }
+    assert_raises(ArgumentError) { ZeroXDA::TradingLab::CopyReplay.new("mark_funding" => "true") }
+  end
 end

@@ -122,6 +122,34 @@ and executable quotes; use mark-price and funding data, validate contract tiers
 and intrabar stops, collect forward-only outcomes, test matched-risk portfolios
 and out-of-sample performance, then expose the experiment in Telegram.
 
+### Optional mark-price and funding replay (v2)
+
+For a small first run, set the copy replay options to
+`{"pricing":"quotes","adaptive_leverage":true,"mark_funding":true,"starting_cash":"100","trade_notional":"10","max_positions":10}`.
+Only the adaptive experiment and its four fixed accounts use this enrichment.
+The top-level unlevered replay and default v1 do not fetch these histories.
+
+- For each eligible USDT swap, require every confirmed one-minute
+  [mark candle](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-mark-price-candlesticks-history).
+  The adverse mark drives the maintenance proxy. Trade-price candles still
+  drive stops, excursions and simulated fills. The exit fill is outside the
+  held candles. A mark breach takes priority over a stop in the same minute.
+- Read [settled rates](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history)
+  backwards until a record at or before entry establishes coverage. Only
+  settlements strictly inside the fill interval count. Model payment at the
+  start of that minute using its opening mark as a proxy for settlement price.
+  Positive realized rates debit longs and credit shorts. No payment follows
+  an earlier stop or liquidation. Training uses full-signal funding on prior
+  completed observations. Boundary timing and intraminute order are assumptions.
+- Signed `funding_pnl` is reported per trade and bank and already enters net
+  results. A full isolated-margin wipeout absorbs the funding balance.
+  Maintenance remains a fixed estimate. Results are simulated, not account bills.
+- Check `coverage.excluded` for missing or invalid marks, funding or unknown
+  instruments. Empty history cannot prove zero funding. Unreported gaps within
+  a returned funding series cannot be detected from timestamps alone.
+  Upstream failures abort the request. A separate 120-page budget caps history
+  requests per replay. Reduce max_positions if exceeded. Prefer async jobs.
+
 ### Forward entry evidence
 
 The long-running `watch-leaders` process now also samples public OKX market context
