@@ -206,10 +206,12 @@ class CopyReplayTest < Minitest::Test
     settings = { "adaptive_leverage" => true, "mark_funding" => true, "starting_cash" => "100",
                  "trade_notional" => "10", "fee_bps" => "0", "slippage_bps" => "0", "follower_delay_seconds" => 0 }
     lab::CopyReplay.new(settings).call([position("1", side, price, price, at, finish)], quotes,
-                                       history: lab::OkxReplayHistory.new(okx: client)).fetch("adaptive_leverage")
+                                       lab::OkxReplayHistory.new(okx: client)).fetch("adaptive_leverage")
   end
 
   def test_realized_funding_direction_and_boundary
+    replay = ZeroXDA::TradingLab::CopyReplay.new("adaptive_leverage" => true, "mark_funding" => true)
+    assert_equal 10, replay.select((1..100).to_a).size
     long = funded_replay
     assert_equal "adaptive_leverage_v2", long.fetch("version")
     assert_equal "-0.1", long.dig("banks", "fixed_10x", "net_pnl")

@@ -124,7 +124,7 @@ and out-of-sample performance, then expose the experiment in Telegram.
 
 ### Optional mark-price and funding replay (v2)
 
-For a small first run, set the copy replay options to
+V2 defaults to the latest 10 positions to bound additional reads. Set the copy replay options to
 `{"pricing":"quotes","adaptive_leverage":true,"mark_funding":true,"starting_cash":"100","trade_notional":"10","max_positions":10}`.
 Only the adaptive experiment and its four fixed accounts use this enrichment.
 The top-level unlevered replay and default v1 do not fetch these histories.

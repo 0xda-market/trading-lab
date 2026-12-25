@@ -58,6 +58,7 @@ module ZeroXDA
         raise ArgumentError, "mark_funding must be boolean" unless [true, false].include?(@mark_funding)
         raise ArgumentError, "mark_funding requires adaptive_leverage" if @mark_funding && !@adaptive
         @delay = integer(settings["follower_delay_seconds"], "follower_delay_seconds", 0..MAX_DELAY_SECONDS)
+        settings["max_positions"] = 10 if @mark_funding && !options.key?("max_positions")
         @max_positions = integer(settings["max_positions"], "max_positions", 1..MAX_POSITIONS)
         raise ArgumentError, "pricing must be one of #{PRICINGS.join(', ')}" unless PRICINGS.include?(@pricing)
         raise ArgumentError, "fee_bps and slippage_bps must be below 10000" if @fee >= 1 || @slippage >= 1
@@ -79,7 +80,7 @@ module ZeroXDA
         positions.last(@max_positions)
       end
 
-      def call(positions, quotes = nil, history: nil)
+      def call(positions, quotes = nil, history = nil)
         raise ArgumentError, "positions must be an array (maximum #{MAX_POSITIONS})" unless positions.is_a?(Array) && positions.size <= MAX_POSITIONS
         raise ArgumentError, "quotes pricing needs market quotes" if quoted? && !quotes.is_a?(Hash)
         rejections = Hash.new(0)
