@@ -180,4 +180,114 @@ class CopyReplayTest < Minitest::Test
     assert_equal ["0.03", "0.005"], trade.values_at("mae", "mfe")
     assert_equal ["0.2", "0.6"], trade.values_at("signal_mae", "signal_mfe")
   end
+  def funded_replay(side: "long", rate: "0.001", mark_low: "100", trade_low: "100", missing: nil)
+    lab = ZeroXDA::TradingLab
+    at = 1_800_000_000_000
+    finish = at + 120_000
+    instrument = "BTC-USDT-SWAP"
+    client = Object.new
+    client.define_singleton_method(:data) do |path, query, rows:, retry_transient:|
+      if path == lab::OkxReplayHistory::MARK
+        raise "wrong mark range" unless query["after"] == finish.to_s && query["before"] == (at - 1).to_s
+        [at, at + 60_000].map do |time|
+          [time.to_s, "100", "100", mark_low, "100", missing == :mark ? "0" : "1"]
+        end
+      else
+        raise "wrong funding range" unless query["after"] == finish.to_s
+        next [] if missing == :funding
+        [at + 60_000, at].map do |time|
+          { "instId" => instrument, "fundingTime" => time.to_s, "realizedRate" => rate, "fundingRate" => "0.9" }
+        end
+      end
+    end
+    price = BigDecimal("100")
+    path = [at, at + 60_000].map { |time| [time, price, BigDecimal(trade_low), price] }
+    quotes = { "mark_bar" => "1m", "quotes" => { 0 => { "entry" => [at, price], "exit" => [finish, price], "path" => path } } }
+    settings = { "adaptive_leverage" => true, "mark_funding" => true, "starting_cash" => "100",
+                 "trade_notional" => "10", "fee_bps" => "0", "slippage_bps" => "0", "follower_delay_seconds" => 0 }
+    lab::CopyReplay.new(settings).call([position("1", side, price, price, at, finish)], quotes,
+                                       lab::OkxReplayHistory.new(okx: client)).fetch("adaptive_leverage")
+  end
+
+  def test_realized_funding_direction_and_boundary
+    replay = ZeroXDA::TradingLab::CopyReplay.new("adaptive_leverage" => true, "mark_funding" => true)
+    assert_equal 10, replay.select((1..100).to_a).size
+    long = funded_replay
+    assert_equal "adaptive_leverage_v2", long.fetch("version")
+    assert_equal "-0.1", long.dig("banks", "fixed_10x", "net_pnl")
+    assert_equal "0.1", funded_replay(side: "short").dig("banks", "fixed_10x", "funding_pnl")
+    assert_equal "0.1", funded_replay(rate: "-0.001").dig("banks", "fixed_10x", "net_pnl")
+    assert_equal "0.0", funded_replay(trade_low: "97").dig("banks", "fixed_10x", "funding_pnl")
+  end
+
+  def test_mark_can_liquidate_without_trade_stop_and_missing_history_is_explicit
+    result = funded_replay(mark_low: "89")
+    assert_equal 1, result.dig("banks", "fixed_10x", "liquidation_proxies")
+    assert_equal "0.0", result.dig("banks", "fixed_10x", "funding_pnl")
+    assert_equal 0, result.dig("banks", "fixed_1x", "liquidation_proxies")
+    assert_equal 1, funded_replay(missing: :mark).dig("coverage", "excluded", "invalid_mark")
+    assert_equal 1, funded_replay(missing: :funding).dig("coverage", "excluded", "missing_funding")
+    assert_equal 1, funded_replay(rate: "").dig("coverage", "excluded", "invalid_funding")
+    assert_raises(ArgumentError) { ZeroXDA::TradingLab::CopyReplay.new("mark_funding" => true) }
+    assert_raises(ArgumentError) { ZeroXDA::TradingLab::CopyReplay.new("mark_funding" => "true") }
+  end
+
+  HISTORY = ZeroXDA::TradingLab::OkxReplayHistory
+
+  # A full history as OKX pages it, newest first; `skip` drops one minute.
+  def history_client(calls, skip: nil, settlements: [])
+    client = Object.new
+    client.define_singleton_method(:data) do |path, query, rows:, retry_transient:|
+      calls << [path, query]
+      last = Integer(query["after"])
+      if path == HISTORY::MARK
+        first = Integer(query["before"]) + 1
+        (first...last).step(60_000).reject { |at| at == skip }.reverse.map { |at| [at.to_s, "1", "1", "1", "1", "1"] }
+      else
+        settlements.select { |at| at < last }.sort.reverse.first(400).map do |at|
+          { "instId" => query["instId"], "fundingTime" => at.to_s, "realizedRate" => "0.0001" }
+        end
+      end
+    end
+    client
+  end
+
+  def test_history_pages_and_reads_overlapping_minutes_once
+    at = 1_800_000_000_000
+    calls = []
+    history = HISTORY.new(okx: history_client(calls, settlements: [at]))
+    assert_equal 250, history.call("BTC-USDT-SWAP", at, at + 250 * 60_000).fetch(:marks).size
+    assert_equal 3, calls.count { |path, _| path == HISTORY::MARK }
+    history.call("BTC-USDT-SWAP", at + 60_000, at + 260 * 60_000)
+    assert_equal 4, calls.count { |path, _| path == HISTORY::MARK }
+    history.call("ETH-USDT-SWAP", at, at + 60_000)
+    assert_equal 5, calls.count { |path, _| path == HISTORY::MARK }
+  end
+
+  def test_funding_pages_back_to_entry
+    at = 1_800_000_000_000
+    settlements = (0..450).map { |i| at + i * 60_000 }
+    history = HISTORY.new(okx: history_client([], settlements: settlements))
+    assert_equal settlements[1..449], history.call("BTC-USDT-SWAP", at, at + 450 * 60_000).fetch(:rates).keys.sort
+    history = HISTORY.new(okx: history_client([], settlements: settlements.drop(1)))
+    assert_equal :missing_funding, history.call("BTC-USDT-SWAP", at, at + 450 * 60_000)
+  end
+
+  def test_a_missing_minute_and_an_exceeded_budget_are_explicit
+    at = 1_800_000_000_000
+    history = HISTORY.new(okx: history_client([], skip: at + 150 * 60_000, settlements: [at]))
+    2.times { assert_equal :missing_mark, history.call("BTC-USDT-SWAP", at, at + 250 * 60_000) }
+    history = HISTORY.new(okx: history_client([], settlements: [at]), budget: 2)
+    assert_raises(ZeroXDA::TradingLab::CopyQuotes::BudgetExceeded) { history.call("BTC-USDT-SWAP", at, at + 250 * 60_000) }
+  end
+
+  def test_history_retries_a_transient_failure_and_names_its_stage
+    lab = ZeroXDA::TradingLab
+    at = 1_800_000_000_000
+    attempts = 0
+    okx = lab::OkxPublic.new(throttle: { lock: Mutex.new, last_request_at: nil }, min_interval: 0, sleeper: ->(_) {},
+                             transport: ->(_) { attempts += 1; [503, ""] })
+    error = assert_raises(lab::OkxPublic::TransientError) { HISTORY.new(okx: okx).call("BTC-USDT-SWAP", at, at + 60_000) }
+    assert_equal [2, "mark_history"], [attempts, error.diagnostic["stage"]]
+  end
 end

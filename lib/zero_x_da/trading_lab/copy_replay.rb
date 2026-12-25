@@ -5,6 +5,7 @@
 require "bigdecimal"
 require "time"
 require_relative "adaptive_leverage"
+require_relative "okx_replay_history"
 
 module ZeroXDA
   module TradingLab
@@ -24,7 +25,7 @@ module ZeroXDA
     class CopyReplay
       DEFAULTS = { "starting_cash" => "1000", "trade_notional" => "100", "fee_bps" => "10",
                    "slippage_bps" => "5", "max_exposure" => "1", "pricing" => "quotes",
-                   "follower_delay_seconds" => 5, "max_positions" => 100, "adaptive_leverage" => false }.freeze
+                   "follower_delay_seconds" => 5, "max_positions" => 100, "adaptive_leverage" => false, "mark_funding" => false }.freeze
       PRICINGS = %w[quotes leader].freeze
       MAX_POSITIONS = 300
       MAX_DELAY_SECONDS = 3600
@@ -53,7 +54,11 @@ module ZeroXDA
         @adaptive = settings["adaptive_leverage"]
         raise ArgumentError, "adaptive_leverage must be boolean" unless [true, false].include?(@adaptive)
         raise ArgumentError, "adaptive_leverage requires quotes pricing" if @adaptive && !quoted?
+        @mark_funding = settings["mark_funding"]
+        raise ArgumentError, "mark_funding must be boolean" unless [true, false].include?(@mark_funding)
+        raise ArgumentError, "mark_funding requires adaptive_leverage" if @mark_funding && !@adaptive
         @delay = integer(settings["follower_delay_seconds"], "follower_delay_seconds", 0..MAX_DELAY_SECONDS)
+        settings["max_positions"] = 10 if @mark_funding && !options.key?("max_positions")
         @max_positions = integer(settings["max_positions"], "max_positions", 1..MAX_POSITIONS)
         raise ArgumentError, "pricing must be one of #{PRICINGS.join(', ')}" unless PRICINGS.include?(@pricing)
         raise ArgumentError, "fee_bps and slippage_bps must be below 10000" if @fee >= 1 || @slippage >= 1
@@ -75,7 +80,7 @@ module ZeroXDA
         positions.last(@max_positions)
       end
 
-      def call(positions, quotes = nil)
+      def call(positions, quotes = nil, history = nil)
         raise ArgumentError, "positions must be an array (maximum #{MAX_POSITIONS})" unless positions.is_a?(Array) && positions.size <= MAX_POSITIONS
         raise ArgumentError, "quotes pricing needs market quotes" if quoted? && !quotes.is_a?(Hash)
         rejections = Hash.new(0)
@@ -185,7 +190,7 @@ module ZeroXDA
         if @adaptive
           result["adaptive_leverage"] = AdaptiveLeverage.new(initial: @initial, margin_cap: @notional, fee: @fee,
                                                              slippage: @slippage, exposure_cap: @max_exposure)
-                                                      .call(positions, plans, quotes["mark_bar"])
+                                                      .call(positions, plans, quotes["mark_bar"], history: (@mark_funding ? history || OkxReplayHistory.new : nil))
         end
         result
       end
