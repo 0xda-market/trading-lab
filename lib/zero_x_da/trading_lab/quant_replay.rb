@@ -11,7 +11,11 @@ module ZeroXDA
     class QuantReplay
       MODELS = %w[raw kalman_bs kalman_twap monte_carlo].freeze
       HORIZON = 53
-      PATHS = 1024
+      PATHS = 16_384
+      # Largest share of observed variance attributed to noise; keeps volatility positive.
+      MAX_NOISE_SHARE = 0.45
+      # A quiet book is still valid; an older one may be a stalled feed.
+      BOOK_AGE_MS = 2_000
       SIZE = 5
       INITIAL = BigDecimal("100")
       LIMIT = BigDecimal("5")
@@ -23,44 +27,53 @@ module ZeroXDA
       end
 
       def run(rows, cutoff)
-        check(cutoff.is_a?(Integer) && cutoff.positive?)
+        check(cutoff.is_a?(Integer) && cutoff.positive? && (cutoff % 300).zero?, "cutoff must be a positive multiple of 300")
         previous = settled = 0
         results = []
         groups = {}
+        missing = { "development" => 0, "holdout" => 0 }
         rows.each_with_index do |row, index|
-          check(row.is_a?(Hash) && row["rule"] == "btc-usd-chainlink-60s-up-gte")
+          check(row.is_a?(Hash) && row["rule"] == "btc-usd-chainlink-60s-up-gte", "unsupported rule")
           start = timestamp(row.fetch("start"))
-          check(start >= previous && (start % 300).zero?)
+          check((start % 300).zero?, "start is not aligned to 300 seconds")
+          check(start >= previous, "duplicate or out-of-order window")
+          if previous.positive?
+            missing["development"] += [([start, cutoff].min - previous) / 300, 0].max
+            missing["holdout"] += [(start - [previous, cutoff].max) / 300, 0].max
+          end
           previous = start + 300
-          check(previous <= cutoff || start >= cutoff)
           phase = start >= cutoff ? "holdout" : "development"
           accounts = groups[phase] ||= MODELS.to_h { |name| [name, Account.new] }
           time = previous - HORIZON
           strike = decimal(row.fetch("opening_twap"))
           prices = row.fetch("ticks")
-          check(prices.is_a?(Array) && prices.size == 61)
+          check(prices.is_a?(Array) && prices.size == 61, "expected 61 ticks")
           values = prices.map.with_index do |tick, i|
-            check(tick.is_a?(Array) && tick.size == 3 && tick[0] == time - 60 + i)
-            check(timestamp(tick[1]).between?(tick[0] * 1000, time * 1000 + 250))
+            check(tick.is_a?(Array) && tick.size == 3 && tick[0] == time - 60 + i, "tick #{i + 1} is malformed or not consecutive")
+            check(timestamp(tick[1]).between?(tick[0] * 1000, time * 1000 + 250), "tick #{i + 1} was received outside its causal interval")
             decimal(tick[2]).to_f
           end
-          check(prices.each_cons(2).all? { |a, b| a[1] <= b[1] })
+          check(prices.each_cons(2).all? { |a, b| a[1] <= b[1] }, "ticks are not in receipt order")
           probs = forecast(values, strike.to_f, start)
           fee = decimal(row.fetch("fee_rate"), zero: true)
-          check(fee < 1 && decimal(row.fetch("min_shares")) <= SIZE)
+          check(fee < 1, "fee_rate must be below 1")
+          check(decimal(row.fetch("min_shares")) <= SIZE, "min_shares exceeds the order size")
           decision = time * 1000 + 250
-          check(settled <= decision)
-          asks = book(row.fetch("decision"), decision - 250, decision)
-          intents = probs.transform_values { |p| choose(p, asks, fee) }
+          check(settled <= decision, "previous settlement was not known at the decision")
+          early = row.fetch("decision")
+          asks = early.nil? ? nil : book(early, decision - 250, decision, "decision")
+          intents = asks ? probs.transform_values { |p| choose(p, asks, fee) } : {}
           # A later snapshot may reject a limit order. It cannot change its side or limit.
           later = row.fetch("execution")
-          fills = later.nil? ? nil : book(later, decision + 500, decision + 750)
+          fills = later.nil? ? nil : book(later, decision + 500, decision + 750, "execution")
           final = decimal(row.fetch("closing_twap"))
           outcome = final >= strike ? "up" : "down"
           settled = timestamp(row.fetch("resolved_ms"))
-          check(settled >= previous * 1000)
+          check(settled >= previous * 1000, "resolved before the window closed")
           details = probs.to_h do |name, p|
             trade = accounts.fetch(name).record(p, intents[name], fills, outcome, fee)
+            trade = trade.merge("status" => "missing_decision") unless asks
+            accounts.fetch(name).tally(trade["status"])
             [name, trade.merge("p_up" => p)]
           end
           results << { "start" => start, "phase" => phase, "outcome" => outcome,
@@ -69,39 +82,45 @@ module ZeroXDA
         rescue KeyError, ArgumentError, TypeError, NoMethodError => e
           raise ArgumentError, "window #{index + 1}: #{e.message}"
         end
-        check(groups.size == 2)
-        { "schema" => "btc-quant-paper-v1", "holdout_at" => cutoff,
+        check(groups.size == 2, "both phases need at least one window")
+        { "schema" => "btc-quant-paper-v1", "holdout_at" => cutoff, "missing_windows" => missing,
           "summary" => groups.transform_values { |group| group.transform_values(&:summary) },
           "windows" => results }
       end
 
       private
 
-      def check(valid)
-        raise ArgumentError, "invalid or noncausal input" unless valid
+      def check(valid, reason)
+        raise ArgumentError, reason unless valid
       end
 
       def timestamp(value)
-        check(value.is_a?(Integer) && value.positive?)
+        check(value.is_a?(Integer) && value.positive?, "timestamp must be a positive integer")
         value
       end
 
       def decimal(s, zero: false)
-        check(s.is_a?(String) && /\A\d{1,12}(?:\.\d{1,12})?\z/.match?(s))
+        check(s.is_a?(String) && /\A\d{1,12}(?:\.\d{1,12})?\z/.match?(s), "expected an unsigned decimal string")
         number = BigDecimal(s)
-        check(zero || number.positive?)
+        check(zero || number.positive?, "decimal must be positive")
         number
       end
 
-      def book(snapshot, earliest, latest)
-        check(timestamp(snapshot.fetch("ms")).between?(earliest, latest))
-        check(timestamp(snapshot.fetch("source_ms")).between?(earliest, snapshot["ms"]))
-        %w[up down].to_h do |side|
-          price, depth = snapshot.fetch(side)
+      def book(snapshot, earliest, latest, label)
+        captured = timestamp(snapshot.fetch("ms"))
+        check(captured.between?(earliest, latest), "#{label} book was captured outside its interval")
+        source = timestamp(snapshot.fetch("source_ms"))
+        check(source <= captured, "#{label} book source is later than its capture")
+        check(captured - source <= BOOK_AGE_MS, "#{label} book is stale")
+        # A null side has no asks and cannot be bought.
+        %w[up down].filter_map do |side|
+          quote = snapshot.fetch(side)
+          next if quote.nil?
+          price, depth = quote
           ask = decimal(price)
-          check(ask < 1)
+          check(ask < 1, "#{label} ask must be below 1")
           [side, [ask, decimal(depth, zero: true)]]
-        end
+        end.to_h
       end
 
       def cdf(z)
@@ -110,23 +129,30 @@ module ZeroXDA
 
       def forecast(values, strike, seed)
         logs = values.map { |v| Math.log(v / strike) * 10_000 }
-        variance = logs.each_cons(2).sum { |a, b| (b - a)**2 } / (logs.size - 1)
-        check(variance.positive?)
+        moves = logs.each_cons(2).map { |a, b| b - a }
+        observed = moves.sum { |move| move**2 } / moves.size
+        check(observed.positive?, "price has zero variance")
+        # Noise R on a random walk with step variance Q gives moves of variance
+        # Q + 2R and lag-one autocovariance -R.
+        lagged = moves.each_cons(2).sum { |a, b| a * b } / (moves.size - 1)
+        noise = (-lagged).clamp(0.0, MAX_NOISE_SHARE * observed)
+        variance = observed - 2 * noise
         mean = logs.first
-        uncertainty = 2.0
+        uncertainty = noise
         logs.drop(1).each do |z|
           prior = uncertainty + variance
-          gain = prior / (prior + 6.0)
+          gain = prior / (prior + noise)
           mean += gain * (z - mean)
           uncertainty = prior * (1 - gain)
         end
+        raw_vol = Math.sqrt(observed * HORIZON) / 10_000
         sigma = Math.sqrt(variance) / 10_000
         vol = sigma * Math.sqrt(HORIZON)
         spot = Math.exp(mean / 10_000)
         known = values.last(60 - HORIZON).sum / strike
         # Arithmetic Brownian approximation for the sum of future prices.
         scale = spot * sigma * Math.sqrt((1..HORIZON).sum { |i| i * i })
-        { "raw" => cdf((logs.last / 10_000 - vol**2 / 2) / vol),
+        { "raw" => cdf((logs.last / 10_000 - raw_vol**2 / 2) / raw_vol),
           "kalman_bs" => cdf((mean / 10_000 - vol**2 / 2) / vol),
           "kalman_twap" => cdf((known + HORIZON * spot - 60) / scale),
           "monte_carlo" => simulate(known, spot, sigma, seed) }
@@ -134,14 +160,16 @@ module ZeroXDA
 
       def simulate(known, spot, sigma, seed)
         rng = Random.new(seed)
+        drift = Math.exp(-sigma**2 / 2)
         wins = 0
         (PATHS / 2).times do
           a = b = spot
           left = right = known
           HORIZON.times do
             z = Math.sqrt(-2 * Math.log(1 - rng.rand)) * Math.cos(2 * Math::PI * rng.rand)
-            a *= Math.exp(sigma * z - sigma**2 / 2)
-            b *= Math.exp(-sigma * z - sigma**2 / 2)
+            step = Math.exp(sigma * z)
+            a *= step * drift
+            b *= drift / step
             left += a
             right += b
           end
@@ -167,6 +195,11 @@ module ZeroXDA
           @fees = @drawdown = ZERO
           @count = @trades = @wins = 0
           @brier = 0.0
+          @statuses = Hash.new(0)
+        end
+
+        def tally(status)
+          @statuses[status] += 1
         end
 
         def self.fee(price, rate)
@@ -180,8 +213,8 @@ module ZeroXDA
           side, limit, edge = intent
           result = { "side" => side, "limit" => limit.to_s("F"), "edge" => edge.to_s("F") }
           return result.merge("status" => "missing_book") unless fills
-          price, depth = fills.fetch(side)
-          return result.merge("status" => "unfilled") if depth < SIZE || price > limit
+          price, depth = fills[side]
+          return result.merge("status" => "unfilled") if price.nil? || depth < SIZE || price > limit
           fee = self.class.fee(price, rate)
           cost = price * SIZE + fee
           return result.merge("status" => "risk_limit") if cost > [LIMIT, @cash].min
@@ -199,6 +232,7 @@ module ZeroXDA
 
         def summary
           { "forecasts" => @count, "fills" => @trades, "wins" => @wins,
+            "statuses" => @statuses.sort.to_h,
             "brier" => @brier / @count, "fees" => @fees.to_s("F"),
             "net_pnl" => (@cash - INITIAL).to_s("F"), "max_drawdown" => @drawdown.to_s("F"),
             "mean_pnl" => @trades.positive? ? ((@cash - INITIAL) / @trades).round(8).to_s("F") : nil }
