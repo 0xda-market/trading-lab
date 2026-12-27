@@ -4,6 +4,7 @@
 
 require "minitest/autorun"
 require "stringio"
+require_relative "../lib/zero_x_da/trading_lab/quant_replay"
 require_relative "../lib/zero_x_da/trading_lab/quant_collector"
 
 class QuantCollectorTest < Minitest::Test
@@ -60,6 +61,17 @@ class QuantCollectorTest < Minitest::Test
     else
       flunk url
     end
+  end
+
+  def test_collected_json_reaches_every_model
+    captured = JSON.parse(JSON.generate(@collector.capture(self)))
+    holdout = JSON.parse(File.readlines(File.expand_path("../examples/quant-synthetic.jsonl", __dir__)).last)
+    report = ZeroXDA::TradingLab::QuantReplay.call([captured, holdout], holdout_at: START + 300)
+    window = report.fetch("windows").first
+    assert_equal "up", window.fetch("outcome")
+    assert_equal %w[kalman_bs kalman_twap monte_carlo raw], window.fetch("models").keys.sort
+    window.fetch("models").each_value { |m| assert_includes 0.0..1.0, m.fetch("p_up") }
+    assert_equal "paper_fill", window.dig("models", "raw", "status")
   end
 
   def test_complete_window
