@@ -1,0 +1,226 @@
+# frozen_string_literal: true
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+
+require "bigdecimal"
+require "json"
+require "net/http"
+require "time"
+require "io/wait"
+require "openssl"
+
+module ZeroXDA
+  module TradingLab
+    # One scheduled capture. The trusted relay sends only normalized Chainlink data.
+    # STDOUT is reserved for complete replay rows. The audit file includes rejected evidence.
+    class QuantCollector
+      RULE = "btc-usd-chainlink-60s-up-gte"
+      STREAM = "https://data.chain.link/streams/btc-usd-twap-60s-streams"
+      CLOB = "https://clob.polymarket.com"
+      GAMMA = "https://gamma-api.polymarket.com"
+      class Gap < StandardError; end
+
+      def initialize(start, audit:, now: -> { (Time.now.to_r * 1000).floor },
+                     wait: ->(s) { sleep(s) }, http: nil)
+        raise ArgumentError, "unaligned start" unless start.positive? && (start % 300).zero?
+        @start, @audit, @now, @wait = start, audit, now, wait
+        @http = http || method(:request)
+        @slug = "btc-updown-5m-#{start}"
+        @base = start * 1000
+        @ticks = []
+        @last = 0
+      end
+
+      def capture(input)
+        raise Gap, "start collector before opening" if clock >= @base
+        until_ms(@base - 10_000)
+        market = metadata
+        info = fetch("#{CLOB}/clob-markets/#{@condition}")
+        configure(info)
+        raise Gap, "market not active" unless market["active"] == true && market["closed"] == false
+        raise Gap, "late discovery" if clock >= @base
+        read_feed(input, @base + 247_250)
+        raise Gap, "missing opening TWAP" unless @opening
+        raise Gap, "incomplete spot series" unless @ticks.size == 61
+        raise Gap, "flat minute" if @ticks.map(&:last).uniq.size == 1
+        execution = snapshot(@base + 247_750)
+        read_feed(input, @base + 310_000, closing: true)
+        raise Gap, "missing closing TWAP" unless @closing
+        resolved = confirm(market)
+        row = { "rule" => RULE, "start" => @start, "opening_twap" => @opening,
+                "closing_twap" => @closing, "resolved_ms" => resolved, "ticks" => @ticks,
+                "decision" => @decision, "execution" => execution,
+                "min_shares" => @minimum, "fee_rate" => @fee }
+        log("accepted", row)
+        row
+      rescue Gap, KeyError, TypeError, ArgumentError, JSON::ParserError, NoMethodError => e
+        reason = e.is_a?(Gap) ? e.message : "invalid evidence (#{e.class})"
+        log("rejected", reason)
+        raise Gap, reason
+      end
+
+      private
+
+      def clock
+        current = @now.call
+        raise Gap, "clock moved backwards" if current < @last
+        @last = current
+      end
+
+      def until_ms(target)
+        delay = target - clock
+        @wait.call(delay / 1000.0) if delay.positive?
+      end
+
+      def log(kind, data)
+        @audit.puts JSON.generate(start: @start, ms: @last, kind: kind, data: data)
+        @audit.flush
+      end
+
+      def request(url, body)
+        uri = URI(url)
+        req = body ? Net::HTTP::Post.new(uri) : Net::HTTP::Get.new(uri)
+        req["Content-Type"] = "application/json"
+        req.body = JSON.generate(body) if body
+        response = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 2, read_timeout: 3,
+                                   write_timeout: 2, max_retries: 0) { |h| h.request(req) }
+        raise Gap, "HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+        JSON.parse(response.body, decimal_class: BigDecimal)
+      rescue IOError, SystemCallError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError => e
+        raise Gap, "transport #{e.class}"
+      end
+
+      def fetch(url, body = nil)
+        value = @http.call(url, body)
+        clock
+        log(url, value)
+        value
+      end
+
+      def metadata
+        m = fetch("#{GAMMA}/markets/slug/#{@slug}")
+        description = m.fetch("description")
+        id = m.fetch("conditionId")
+        raise Gap, "unexpected market" unless m.fetch("slug") == @slug &&
+          Time.iso8601(m.fetch("endDate")).to_r == @start + 300 &&
+          id.match?(/\A0x[0-9a-fA-F]{64}\z/) &&
+          m.fetch("resolutionSource").delete_suffix("/") == STREAM &&
+          description.include?("60-second") && description.include?("TWAP") &&
+          description.include?('resolve to "Up"') && description.include?("greater than or equal to") &&
+          description.include?("at the beginning") && description.include?("at the end")
+        raise Gap, "market changed" if @condition && @condition != id
+        @condition = id
+        m
+      end
+
+      def decimal(value)
+        s = value.is_a?(BigDecimal) ? value.to_s("F") : value.to_s
+        raise Gap, "bad decimal" unless /\A\d{1,12}(?:\.\d{1,18})?\z/.match?(s) && BigDecimal(s).positive?
+        BigDecimal(s).to_s("F")
+      end
+
+      def configure(info)
+        tokens = info.fetch("t")
+        @ids = tokens.to_h { |t| [t.fetch("o").downcase, t.fetch("t")] }
+        raise Gap, "invalid tokens" unless tokens.size == 2 && @ids.keys.sort == %w[down up] &&
+          @ids.values.uniq.size == 2 && @ids.values.all? { |id| id.match?(/\A\d{1,80}\z/) }
+        @minimum = decimal(info.fetch("mos"))
+        fd = info.fetch("fd")
+        @fee = decimal(fd.fetch("r"))
+        raise Gap, "unsupported fee or size" unless fd.fetch("e") == 1 && BigDecimal(@fee) < 1 &&
+          BigDecimal(@minimum) <= 5
+      end
+
+      def snapshot(target)
+        until_ms(target)
+        raise Gap, "missed capture interval" unless clock.between?(target, target + 250)
+        books = fetch("#{CLOB}/books", @ids.values.map { |id| { "token_id" => id } })
+        captured = @last
+        raise Gap, "late book" if captured > target + 250
+        raise Gap, "wrong books" unless books.size == 2 &&
+          books.map { |book| book.fetch("asset_id") }.sort == @ids.values.sort
+        sources = []
+        sides = @ids.transform_values do |id|
+          book = books.find { |b| b["asset_id"] == id }
+          raise Gap, "wrong condition" unless book.fetch("market") == @condition
+          source = Integer(book.fetch("timestamp").to_s, 10)
+          raise Gap, "stale book" unless (captured - source).between?(0, 2000)
+          sources << source
+          asks = book.fetch("asks").map { |q| [decimal(q.fetch("price")), decimal(q.fetch("size"))] }
+          best = asks.min_by { |q| BigDecimal(q.first) }
+          best if best && BigDecimal(best.first) < 1
+        end
+        sides.merge("ms" => captured, "source_ms" => sources.min)
+      rescue Gap, KeyError, ArgumentError, TypeError, NoMethodError => e
+        log("book_gap", e.message)
+        nil
+      end
+
+      def read_feed(input, deadline, closing: false)
+        buffer = (@buffer ||= +"")
+        loop do
+          current = clock
+          if !closing && !@attempted && current >= @base + 247_000
+            @attempted = true
+            @decision = snapshot(@base + 247_000)
+            next
+          end
+          break if current >= deadline || (closing && @closing)
+          wake = closing || @attempted ? deadline : @base + 247_000
+          if (line = buffer.slice!(/\A[^\n]*\n/))
+            observe(JSON.parse(line), current)
+          elsif input.wait_readable((wake - current) / 1000.0)
+            chunk = input.read_nonblock(8192, exception: false)
+            raise Gap, "relay disconnected" if chunk.nil?
+            buffer << chunk unless chunk == :wait_readable
+            raise Gap, "oversized feed record" if buffer.bytesize > 65_536
+          end
+        end
+      end
+
+      def observe(event, received)
+        raise Gap, "wrong feed" unless event.fetch("provider") == "chainlink" && event.fetch("symbol") == "btcusd"
+        ms = event.fetch("timestamp")
+        raise Gap, "invalid source time" unless ms.is_a?(Integer) && ms <= received && (ms % 1000).zero?
+        raise Gap, "expected a decimal string" unless event.fetch("value").is_a?(String)
+        price = decimal(event.fetch("value"))
+        log("oracle", event.slice("provider", "symbol", "channel", "timestamp", "window_seconds", "value"))
+        case event.fetch("channel")
+        when "price.crypto.twap"
+          raise Gap, "wrong averaging period" unless event.fetch("window_seconds") == 60
+          if ms == @base
+            raise Gap, "duplicate opening" if @opening
+            @opening = price
+          elsif ms == @base + 300_000
+            @closing = price
+          end
+        when "price.crypto"
+          return unless (ms - @base).between?(187_000, 247_000)
+          raise Gap, "missing or reordered tick" unless ms == @base + 187_000 + @ticks.size * 1000
+          raise Gap, "late tick" if received > @base + 247_250
+          @ticks << [ms / 1000, received, price]
+        else
+          raise Gap, "unsupported channel"
+        end
+      end
+
+      def confirm(initial)
+        raise Gap, "already closed" unless initial.fetch("closed") == false
+        deadline = @base + 535_000
+        while clock < deadline
+          market = metadata
+          if market.fetch("closed") && market["umaResolutionStatus"] == "resolved"
+            outcomes = JSON.parse(market.fetch("outcomes"))
+            prices = JSON.parse(market.fetch("outcomePrices"))
+            winner = BigDecimal(@closing) >= BigDecimal(@opening) ? "Up" : "Down"
+            raise Gap, "inconsistent settlement" unless outcomes.sort == %w[Down Up] &&
+              prices.sort == %w[0 1] && outcomes[prices.index("1")] == winner && @last <= deadline
+            return @last
+          end
+          @wait.call(10)
+        end
+        raise Gap, "unconfirmed settlement"
+      end
+    end
+  end
+end

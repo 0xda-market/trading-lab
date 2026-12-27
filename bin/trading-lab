@@ -265,6 +265,18 @@ begin
   when "okx-leaders" then okx_leaders(ARGV)
   when "weekly-digest" then weekly_digest(ARGV)
   when "migrate" then migrate(ARGV)
+  when "collect-quant"
+    require_relative "../lib/zero_x_da/trading_lab/quant_collector"
+    raise ArgumentError, "expected START_EPOCH AUDIT_PATH" unless ARGV.size == 2
+    begin
+      File.open(ARGV.last, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |audit|
+        collector = ZeroXDA::TradingLab::QuantCollector.new(Integer(ARGV.first, 10), audit: audit)
+        puts JSON.generate(collector.capture($stdin))
+      end
+    rescue ZeroXDA::TradingLab::QuantCollector::Gap, Errno::EEXIST => error
+      warn "collect-quant: #{error.message}"
+      exit 5
+    end
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
   when "watch-leaders" then watch_leaders(ARGV)
