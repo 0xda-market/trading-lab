@@ -270,12 +270,26 @@ begin
   when "okx-leaders" then okx_leaders(ARGV)
   when "weekly-digest" then weekly_digest(ARGV)
   when "migrate" then migrate(ARGV)
+  when "collect-quant"
+    require_relative "../lib/zero_x_da/trading_lab/quant_collector"
+    raise ArgumentError, "expected START_EPOCH AUDIT_PATH" unless ARGV.size == 2
+    start = Integer(ARGV.first, 10)
+    ZeroXDA::TradingLab::QuantCollector.check_start(start)
+    begin
+      File.open(ARGV.last, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |audit|
+        collector = ZeroXDA::TradingLab::QuantCollector.new(start, audit: audit)
+        puts JSON.generate(collector.capture($stdin))
+      end
+    rescue ZeroXDA::TradingLab::QuantCollector::Gap, Errno::EEXIST => error
+      warn "collect-quant: #{error.message}"
+      exit 5
+    end
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
   when "watch-leaders" then watch_leaders(ARGV)
   when "watch-report" then watch_report(ARGV)
   when "screen-leaders" then screen_leaders(ARGV)
-  else raise ArgumentError, "expected quant-replay PATH HOLDOUT_EPOCH, replay PATH, okx-leaders, weekly-digest, migrate, collect-okx, collect-telegram, watch-leaders, watch-report or screen-leaders"
+  else raise ArgumentError, "expected collect-quant START_EPOCH AUDIT_PATH, quant-replay PATH HOLDOUT_EPOCH, replay PATH, okx-leaders, weekly-digest, migrate, collect-okx, collect-telegram, watch-leaders, watch-report or screen-leaders"
   end
 rescue ArgumentError, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT => error
   warn "#{command || 'trading-lab'} error: #{error.message}"
