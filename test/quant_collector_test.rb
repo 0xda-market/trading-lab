@@ -73,6 +73,13 @@ class QuantCollectorTest < Minitest::Test
     assert_equal "accepted", JSON.parse(@audit.string.lines.last)["kind"]
   end
 
+  def test_full_oracle_precision_is_audited
+    @events[1][1].sub!("100001", "100001.123456789012345678")
+    row = @collector.capture(self)
+    assert_equal "100001.123456789012", row["ticks"].first.last
+    assert_includes @audit.string, "100001.123456789012345678"
+  end
+
   def test_stale_books
     @age = 2001
     row = @collector.capture(self)

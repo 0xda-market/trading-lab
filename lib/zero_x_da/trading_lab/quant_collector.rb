@@ -42,13 +42,18 @@ module ZeroXDA
         read_feed(input, @base + 247_250)
         raise Gap, "missing opening TWAP" unless @opening
         raise Gap, "incomplete spot series" unless @ticks.size == 61
-        raise Gap, "flat minute" if @ticks.map(&:last).uniq.size == 1
+        raise Gap, "flat minute" if @ticks.map { |t| t.last.to_f }.uniq.size == 1
         execution = snapshot(@base + 247_750)
         read_feed(input, @base + 310_000, closing: true)
         raise Gap, "missing closing TWAP" unless @closing
         resolved = confirm(market)
-        row = { "rule" => RULE, "start" => @start, "opening_twap" => @opening,
-                "closing_twap" => @closing, "resolved_ms" => resolved, "ticks" => @ticks,
+        opening, closing = [@opening, @closing].map { |v| rounded(v) }
+        raise Gap, "invalid TWAP" unless [opening, closing].all? { |v| BigDecimal(v).positive? }
+        if (BigDecimal(opening) <=> BigDecimal(closing)) != (BigDecimal(@opening) <=> BigDecimal(@closing))
+          raise Gap, "TWAP comparison would lose precision"
+        end
+        row = { "rule" => RULE, "start" => @start, "opening_twap" => opening,
+                "closing_twap" => closing, "resolved_ms" => resolved, "ticks" => @ticks,
                 "decision" => @decision, "execution" => execution,
                 "min_shares" => @minimum, "fee_rate" => @fee }
         log("accepted", row)
@@ -113,9 +118,14 @@ module ZeroXDA
         m
       end
 
-      def decimal(value)
+      def rounded(value)
+        BigDecimal(value).round(12, BigDecimal::ROUND_HALF_UP).to_s("F")
+      end
+
+      def decimal(value, oracle: false)
         s = value.is_a?(BigDecimal) ? value.to_s("F") : value.to_s
         raise Gap, "bad decimal" unless /\A\d{1,12}(?:\.\d{1,18})?\z/.match?(s) && BigDecimal(s).positive?
+        raise Gap, "unsupported book precision" unless oracle || BigDecimal(s) == BigDecimal(rounded(s))
         BigDecimal(s).to_s("F")
       end
 
@@ -183,7 +193,7 @@ module ZeroXDA
         ms = event.fetch("timestamp")
         raise Gap, "invalid source time" unless ms.is_a?(Integer) && ms <= received && (ms % 1000).zero?
         raise Gap, "expected a decimal string" unless event.fetch("value").is_a?(String)
-        price = decimal(event.fetch("value"))
+        price = decimal(event.fetch("value"), oracle: true)
         log("oracle", event.slice("provider", "symbol", "channel", "timestamp", "window_seconds", "value"))
         case event.fetch("channel")
         when "price.crypto.twap"
@@ -197,8 +207,9 @@ module ZeroXDA
         when "price.crypto"
           return unless (ms - @base).between?(187_000, 247_000)
           raise Gap, "missing or reordered tick" unless ms == @base + 187_000 + @ticks.size * 1000
+          raise Gap, "invalid BTC price" unless BigDecimal(rounded(price)).positive?
           raise Gap, "late tick" if received > @base + 247_250
-          @ticks << [ms / 1000, received, price]
+          @ticks << [ms / 1000, received, rounded(price)]
         else
           raise Gap, "unsupported channel"
         end

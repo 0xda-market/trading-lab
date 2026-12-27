@@ -28,6 +28,8 @@ Never include credentials. Example normalized records with illustrative values:
 
 Use source epoch milliseconds, whole seconds, exact decimal strings and a
 synchronized local clock. The collector timestamps consumption locally.
+The audit retains original oracle strings. Replay prices round half up to 12
+decimal places. A change to the ordering of the averages rejects the row.
 Supply boundary TWAP updates at start and end, and every spot second from
 start + 187 through +247. No interpolation or rollover from an earlier window.
 Only a matching resolved Gamma result within 235 seconds after close is kept.
