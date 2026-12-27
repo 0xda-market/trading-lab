@@ -273,9 +273,11 @@ begin
   when "collect-quant"
     require_relative "../lib/zero_x_da/trading_lab/quant_collector"
     raise ArgumentError, "expected START_EPOCH AUDIT_PATH" unless ARGV.size == 2
+    start = Integer(ARGV.first, 10)
+    ZeroXDA::TradingLab::QuantCollector.check_start(start)
     begin
       File.open(ARGV.last, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |audit|
-        collector = ZeroXDA::TradingLab::QuantCollector.new(Integer(ARGV.first, 10), audit: audit)
+        collector = ZeroXDA::TradingLab::QuantCollector.new(start, audit: audit)
         puts JSON.generate(collector.capture($stdin))
       end
     rescue ZeroXDA::TradingLab::QuantCollector::Gap, Errno::EEXIST => error

@@ -8,6 +8,7 @@ require "net/http"
 require "time"
 require "io/wait"
 require "openssl"
+require "zlib"
 
 module ZeroXDA
   module TradingLab
@@ -18,13 +19,23 @@ module ZeroXDA
       STREAM = "https://data.chain.link/streams/btc-usd-twap-60s-streams"
       CLOB = "https://clob.polymarket.com"
       GAMMA = "https://gamma-api.polymarket.com"
+      POLL_MS = 10
       class Gap < StandardError; end
+      # A failed or unreadable response. Another request may succeed.
+      class Unavailable < Gap; end
+
+      def self.check_start(start)
+        raise ArgumentError, "unaligned start" unless start.positive? && (start % 300).zero?
+      end
 
       def initialize(start, audit:, now: -> { (Time.now.to_r * 1000).floor },
-                     wait: ->(s) { sleep(s) }, http: nil)
-        raise ArgumentError, "unaligned start" unless start.positive? && (start % 300).zero?
+                     wait: ->(s) { sleep(s) }, http: nil, background: nil)
+        self.class.check_start(start)
         @start, @audit, @now, @wait = start, audit, now, wait
+        # http returns the raw body. background starts a request and returns a poll
+        # that gives nil while it runs, then [body or error, completion time in ms].
         @http = http || method(:request)
+        @background = background || method(:in_thread)
         @slug = "btc-updown-5m-#{start}"
         @base = start * 1000
         @ticks = []
@@ -89,17 +100,40 @@ module ZeroXDA
         req.body = JSON.generate(body) if body
         response = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 2, read_timeout: 3,
                                    write_timeout: 2, max_retries: 0) { |h| h.request(req) }
-        raise Gap, "HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
-        JSON.parse(response.body, decimal_class: BigDecimal)
-      rescue IOError, SystemCallError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError => e
-        raise Gap, "transport #{e.class}"
+        raise Unavailable, "HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+        body = response.body.to_s.dup.force_encoding(Encoding::UTF_8)
+        raise Unavailable, "invalid response encoding" unless body.valid_encoding?
+        body
+      rescue IOError, SystemCallError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError,
+             Net::ProtocolError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Zlib::Error => e
+        raise Unavailable, "transport #{e.class}"
       end
 
       def fetch(url, body = nil)
-        value = @http.call(url, body)
+        raw = @http.call(url, body)
         clock
-        log(url, value)
-        value
+        parse(url, raw)
+      end
+
+      # The audit keeps the exact body, so numbers stay as the provider sent them.
+      def parse(url, raw)
+        log(url, raw)
+        JSON.parse(raw, decimal_class: BigDecimal)
+      rescue JSON::ParserError
+        raise Unavailable, "response is not JSON"
+      end
+
+      def in_thread(url, body)
+        thread = Thread.new do
+          result = begin
+            @http.call(url, body)
+          rescue Gap => e
+            e
+          end
+          [result, @now.call]
+        end
+        thread.report_on_exception = false
+        -> { thread.value unless thread.alive? }
       end
 
       def metadata
@@ -141,11 +175,29 @@ module ZeroXDA
           BigDecimal(@minimum) <= 5
       end
 
+      def books_request
+        ["#{CLOB}/books", @ids.values.map { |id| { "token_id" => id } }]
+      end
+
       def snapshot(target)
         until_ms(target)
-        raise Gap, "missed capture interval" unless clock.between?(target, target + 250)
-        books = fetch("#{CLOB}/books", @ids.values.map { |id| { "token_id" => id } })
-        captured = @last
+        guard_book do
+          raise Gap, "missed capture interval" unless clock.between?(target, target + 250)
+          url, body = books_request
+          raw = @http.call(url, body)
+          read_books(raw, clock, target)
+        end
+      end
+
+      def guard_book
+        yield
+      rescue Gap, KeyError, ArgumentError, TypeError, NoMethodError => e
+        log("book_gap", e.message)
+        nil
+      end
+
+      def read_books(raw, captured, target)
+        books = parse("#{CLOB}/books", raw)
         raise Gap, "late book" if captured > target + 250
         raise Gap, "wrong books" unless books.size == 2 &&
           books.map { |book| book.fetch("asset_id") }.sort == @ids.values.sort
@@ -161,22 +213,39 @@ module ZeroXDA
           best if best && BigDecimal(best.first) < 1
         end
         sides.merge("ms" => captured, "source_ms" => sources.min)
-      rescue Gap, KeyError, ArgumentError, TypeError, NoMethodError => e
-        log("book_gap", e.message)
-        nil
+      end
+
+      # The decision book is requested in the background, because the last ticks
+      # arrive at the same time and must be stamped when they are received.
+      def poll_decision(current, final: false)
+        target = @base + 247_000
+        if !@attempted && current >= target
+          @attempted = true
+          guard_book do
+            raise Gap, "missed capture interval" if current > target + 250
+            @pending = @background.call(*books_request)
+          end
+        elsif @pending
+          result = @pending.call
+          return unless result || final
+          @pending = nil
+          @decision = guard_book do
+            raise Gap, "late book" unless result
+            raw, captured = result
+            raise raw if raw.is_a?(Exception)
+            read_books(raw, captured, target)
+          end
+        end
       end
 
       def read_feed(input, deadline, closing: false)
         buffer = (@buffer ||= +"")
         loop do
           current = clock
-          if !closing && !@attempted && current >= @base + 247_000
-            @attempted = true
-            @decision = snapshot(@base + 247_000)
-            next
-          end
+          poll_decision(current) unless closing
           break if current >= deadline || (closing && @closing)
           wake = closing || @attempted ? deadline : @base + 247_000
+          wake = [wake, current + POLL_MS].min if @pending
           if (line = buffer.slice!(/\A[^\n]*\n/))
             observe(JSON.parse(line), current)
           elsif input.wait_readable((wake - current) / 1000.0)
@@ -186,6 +255,7 @@ module ZeroXDA
             raise Gap, "oversized feed record" if buffer.bytesize > 65_536
           end
         end
+        poll_decision(@last, final: true) unless closing
       end
 
       def observe(event, received)
@@ -219,8 +289,14 @@ module ZeroXDA
         raise Gap, "already closed" unless initial.fetch("closed") == false
         deadline = @base + 535_000
         while clock < deadline
-          market = metadata
-          if market.fetch("closed") && market["umaResolutionStatus"] == "resolved"
+          market = begin
+            metadata
+          rescue Unavailable => e
+            clock
+            log("settlement_retry", e.message)
+            nil
+          end
+          if market && market.fetch("closed") && market["resolutionStatus"] == "resolved"
             outcomes = JSON.parse(market.fetch("outcomes"))
             prices = JSON.parse(market.fetch("outcomePrices"))
             winner = BigDecimal(@closing) >= BigDecimal(@opening) ? "Up" : "Down"
