@@ -147,7 +147,8 @@ module ZeroXDA
       end
 
       def metadata
-        m = fetch("#{GAMMA}/markets/slug/#{@slug}")
+        # Gamma's CDN caches each URL for five minutes, longer than settlement takes.
+        m = fetch("#{GAMMA}/markets/slug/#{@slug}?_=#{clock}")
         description = m.fetch("description")
         id = m.fetch("conditionId")
         raise Gap, "unexpected market" unless m.fetch("slug") == @slug &&

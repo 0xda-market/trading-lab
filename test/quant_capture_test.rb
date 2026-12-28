@@ -122,8 +122,10 @@ class QuantCaptureTest < Minitest::Test
     end
     input.define_singleton_method(:read_nonblock) { |*, **| lines.shift.last }
     id = "0x#{'a' * 64}"
+    cached = {}
     http = lambda do |url, _body|
-      closed = now >= (START + 300) * 1000
+      # The live CDN returns the first answer for a URL again for five minutes.
+      closed = cached.key?(url) ? cached[url] : cached[url] = now >= (START + 300) * 1000
       JSON.generate(
         if url.include?("/slug/")
           # Prices rose, but the official result is Down.

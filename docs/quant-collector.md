@@ -62,6 +62,7 @@ decimal places. A change to the ordering of the averages rejects the row.
 Supply boundary TWAP updates at start and end, and every spot second from
 start + 187 through +247. No interpolation or rollover from an earlier window.
 Only a matching resolved Gamma result within 235 seconds after close is kept.
+Gamma answers are cached for five minutes per URL, so each poll uses a new URL.
 A failed or unreadable settlement response is logged and polled again until then.
 Settlement time is local confirmation, not exchange execution time.
 
