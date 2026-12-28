@@ -111,6 +111,18 @@ class QuantCaptureTest < Minitest::Test
     assert_raises(Relay::Gap) { relay(Feed.new([[(START - 69) * 1000, "1"], [(START - 70) * 1000, "1"]])) }
   end
 
+  def test_a_service_notice_is_not_a_gap
+    feed = Feed.new(updates)
+    feed.push('{"event":"notice","code":"64008","msg":"The connection will soon be closed for a service upgrade."}')
+    assert_equal relay(Feed.new(updates)), relay(feed)
+  end
+
+  def test_an_unexpected_frame_is_named_in_the_rejection
+    feed = Feed.new(updates)
+    feed.push('{"arg":{"channel":"other"}}')
+    assert_includes assert_raises(Relay::Gap) { relay(feed) }.message, "other"
+  end
+
   # The relay's own output, at the times it was written, through the collector and the replay.
   def test_relay_output_reaches_the_replay_with_the_official_outcome
     now = (START - 15) * 1000
