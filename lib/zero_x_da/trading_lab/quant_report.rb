@@ -51,16 +51,19 @@ module ZeroXDA
           "source" => replay["source"], "proxy_mismatches" => replay["proxy_mismatches"],
           "start_balance" => QuantReplay::INITIAL.to_s("F"), "trade_limit" => QuantReplay::LIMIT.to_s("F"),
           "models" => replay.dig("summary", "all").to_h do |name, summary|
-            trades = replay["windows"].filter_map { |window| window.dig("models", name, "pnl")&.to_f }
+            filled = replay["windows"].map { |window| window.dig("models", name) }.select { |trade| trade["pnl"] }
+            trades = filled.map { |trade| trade.values_at("price", "pnl").map(&:to_f) }
             [name, result(summary, trades)]
           end }
       end
 
+      # At a fair price a share wins as often as it costs. Two standard deviations of such trades
+      # are the reach of luck. The observed results would understate it: a run of cheap wins
+      # at 95 cents shows almost no spread until the first loss.
       def result(summary, trades)
-        net = trades.sum
+        net = trades.sum(&:last)
         range = if trades.size >= MIN_TRADES
-                  mean = net / trades.size
-                  spread = 2 * Math.sqrt(trades.sum { |pnl| (pnl - mean)**2 } / (trades.size - 1) * trades.size)
+                  spread = 2 * QuantReplay::SIZE * Math.sqrt(trades.sum { |price, _| price * (1 - price) })
                   [(net - spread).round(2), (net + spread).round(2)]
                 end
         verdict = if range.nil? then "too few trades"

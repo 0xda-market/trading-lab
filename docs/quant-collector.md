@@ -41,8 +41,9 @@ same directory: recorded windows are kept and the interrupted ones count as lost
 account per model: 100 to start, at most 5 per trade, fees included. It reports
 how many windows were recorded, rejected, unfinished or absent. While nothing is
 recorded it prints only the counts and the rejection reasons. `luck_range` is
-the net result plus and minus two standard errors. A range that contains zero is
-not evidence of profit or loss, and four models are compared at once, so one of
+the net result plus and minus two standard deviations of what the same trades
+would return if every price paid were fair. A range that contains zero is not
+evidence of profit or loss, and four models are compared at once, so one of
 them can look good by chance. Below 30 trades there is no verdict.
 
 In the production image the directory is `/var/lib/quant`, the mount point of the

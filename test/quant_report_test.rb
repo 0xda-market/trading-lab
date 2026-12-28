@@ -46,12 +46,19 @@ class QuantReportTest < Minitest::Test
   end
 
   def test_verdict_needs_a_range_clear_of_zero
-    verdict = ->(pnls) { Report.result({}, pnls)["verdict"] }
-    assert_equal "too few trades", verdict.call([1.0] * 29)
-    assert_equal "above zero", verdict.call([1.0] * 30)
-    assert_equal "below zero", verdict.call([-1.0] * 30)
-    assert_equal "within luck", verdict.call([2.0, -2.0] * 20)
-    assert_equal [-25.62, 25.62], Report.result({}, [2.0, -2.0] * 20)["luck_range"]
+    verdict = ->(trades) { Report.result({}, trades)["verdict"] }
+    assert_equal "too few trades", verdict.call([[0.5, 2.5]] * 29)
+    assert_equal "above zero", verdict.call([[0.5, 2.5]] * 30)
+    assert_equal "below zero", verdict.call([[0.5, -2.5]] * 30)
+    assert_equal "within luck", verdict.call([[0.5, 2.5], [0.5, -2.5]] * 20)
+    # 2 * 5 shares * sqrt(40 trades * 0.25)
+    assert_equal [-31.62, 31.62], Report.result({}, [[0.5, 2.5], [0.5, -2.5]] * 20)["luck_range"]
+  end
+
+  # Thirty wins at 95 cents happen by luck in 21% of cases, although their results hardly differ.
+  def test_a_run_of_expensive_wins_is_not_an_edge
+    result = Report.result({}, [[0.95, 0.24]] * 30)
+    assert_equal ["within luck", [-4.74, 19.14]], result.values_at("verdict", "luck_range")
   end
 
   def test_nothing_recorded_still_reports_the_reasons
