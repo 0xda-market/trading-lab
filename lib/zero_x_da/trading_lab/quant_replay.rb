@@ -57,11 +57,14 @@ module ZeroXDA
           accounts = groups[phase] ||= MODELS.to_h { |name| [name, Account.new] }
           time = previous - HORIZON
           strike = decimal(row.fetch("opening_twap"))
+          # Rows without the moment of the decision were decided 250 ms after the last tick.
+          decision = timestamp(row.fetch("decision_ms", time * 1000 + 250))
+          check(decision.between?(time * 1000, time * 1000 + 1_000), "decision was not made within a second of the last tick")
           prices = row.fetch("ticks")
           check(prices.is_a?(Array) && prices.size == 61, "expected 61 ticks")
           values = prices.map.with_index do |tick, i|
             check(tick.is_a?(Array) && tick.size == 3 && tick[0] == time - 60 + i, "tick #{i + 1} is malformed or not consecutive")
-            check(timestamp(tick[1]).between?(tick[0] * 1000, time * 1000 + 250), "tick #{i + 1} was received outside its causal interval")
+            check(timestamp(tick[1]).between?(tick[0] * 1000, decision), "tick #{i + 1} was received outside its causal interval")
             decimal(tick[2]).to_f
           end
           check(prices.each_cons(2).all? { |a, b| a[1] <= b[1] }, "ticks are not in receipt order")
@@ -69,14 +72,13 @@ module ZeroXDA
           fee = decimal(row.fetch("fee_rate"), zero: true)
           check(fee < 1, "fee_rate must be below 1")
           check(decimal(row.fetch("min_shares")) <= SIZE, "min_shares exceeds the order size")
-          decision = time * 1000 + 250
           check(settled <= decision, "previous settlement was not known at the decision")
           early = row.fetch("decision")
-          asks = early.nil? ? nil : book(early, decision - 250, decision, "decision")
+          asks = early.nil? ? nil : book(early, time * 1000, decision, "decision")
           intents = asks ? probs.transform_values { |p| choose(p, asks, fee) } : {}
           # A later snapshot may reject a limit order. It cannot change its side or limit.
           later = row.fetch("execution")
-          fills = later.nil? ? nil : book(later, decision + 500, decision + 750, "execution")
+          fills = later.nil? ? nil : book(later, decision + 500, decision + 1_500, "execution")
           final = decimal(row.fetch("closing_twap"))
           outcome = observed = final >= strike ? "up" : "down"
           if source != "chainlink"

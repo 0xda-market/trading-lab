@@ -17,7 +17,7 @@ module ZeroXDA
       URL = "wss://ws.okx.com/ws/v5/public"
       INDEX = "BTC-USD"
       WINDOW = 60
-      # Observed delivery lag is 90-190 ms. The collector accepts a second for 250 ms.
+      # Observed delivery lag is 90-190 ms. The collector waits one second for the last price.
       GRACE_MS = 200
       # The index is pushed on change. An older price may be a stalled feed.
       STALE_MS = 5_000

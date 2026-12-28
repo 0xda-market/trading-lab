@@ -25,11 +25,13 @@ class QuantCollectorTest < Minitest::Test
                 # Resolution fields as returned by the live API. It sends no umaResolutionStatus.
                 "resolutionMechanism" => "oracle", "umaResolutionStatuses" => "[]" }
     @books_delay = 0
+    @stall_at = @resume_at = nil
+    @drift = 0
     @bad_polls = 0
     @events = [event(0, true)] + (187..247).map { |i| event(i, false) } + [event(300, true)]
     @age = 50
     @exponent = 1
-    @collector = Collector.new(START, now: -> { @now }, wait: ->(s) { @now += (s * 1000).round },
+    @collector = Collector.new(START, now: -> { @now += @drift }, wait: ->(s) { @now += (s * 1000).round },
                                audit: @audit, http: method(:request), background: method(:background))
   end
 
@@ -51,6 +53,10 @@ class QuantCollectorTest < Minitest::Test
   def wait_readable(seconds)
     limit = @now + (seconds * 1000).round
     @now = [@now, [limit, @events.first.first].min].max
+    if @stall_at && @now >= @stall_at
+      @now = @resume_at
+      @stall_at = nil
+    end
     @now >= @events.first.first
   end
 
@@ -101,7 +107,7 @@ class QuantCollectorTest < Minitest::Test
     assert_equal [START + 247, BASE + 247_075, "100001.0"], row["ticks"].last
     assert_equal ["0.33", "10.0"], row["decision"]["up"]
     assert_nil row["decision"]["down"]
-    assert_equal BASE + 247_750, row["execution"]["ms"]
+    assert_equal [BASE + 247_075, BASE + 247_575], [row["decision_ms"], row["execution"]["ms"]]
     assert_equal BASE + 300_075, row["resolved_ms"]
     assert_equal "accepted", JSON.parse(@audit.string.lines.last)["kind"]
   end
@@ -142,14 +148,61 @@ class QuantCollectorTest < Minitest::Test
   end
 
   def test_slow_decision_book_keeps_the_window
-    [250, 251, 600].each do |delay|
+    [600, 1_000, 1_001, 3_000].each do |delay|
       setup
       @books_delay = delay
       row = @collector.capture(self)
       assert_equal BASE + 247_075, row["ticks"].last[1]
-      delay == 250 ? assert_equal(BASE + 247_250, row["decision"]["ms"]) : assert_nil(row["decision"])
-      refute_nil row["execution"]
+      delay > 1_000 ? assert_nil(row["decision"]) : assert_equal(BASE + 247_000 + delay, row["decision"]["ms"])
+      # The collector looks for the answer every 10 ms.
+      assert_includes 0..10, row["decision_ms"] - BASE - 247_000 - [delay, 1_000].min
+      assert_equal row["decision_ms"] + 500, row["execution"]["ms"]
     end
+  end
+
+  def test_slow_last_price_keeps_the_window_for_a_second
+    [247_990, 247_999, 248_000].each do |offset|
+      setup
+      received = BASE + offset
+      @events[-2][0] = received
+      row = @collector.capture(self)
+      assert_equal received, row["ticks"].last[1]
+      assert_equal BASE + 247_000, row["decision"]["ms"]
+      assert_equal [received, received + 500], [row["decision_ms"], row["execution"]["ms"]]
+      assert_equal received, replayed(row)["decision_ms"]
+    end
+
+    setup
+    @events[-2][0] = BASE + 248_001
+    error = assert_raises(Collector::Gap) { @collector.capture(self) }
+    assert_equal "incomplete spot series", error.message
+  end
+
+  def test_scheduler_stall_cannot_backdate_decision
+    @books_delay = 990
+    @stall_at = BASE + 247_990
+    @resume_at = BASE + 248_400
+    row = @collector.capture(self)
+    assert_untraded row
+    assert_includes @audit.string, "late decision"
+  end
+
+  # A real clock has moved on by the time the deadline is noticed.
+  def test_late_book_keeps_the_window_on_a_moving_clock
+    @drift = 1
+    @books_delay = 3_000
+    assert_untraded @collector.capture(self)
+    assert_includes @audit.string, "late book"
+  end
+
+  def assert_untraded(row)
+    assert_nil row["decision"]
+    assert_equal BASE + 248_000, row["decision_ms"]
+    assert_equal ["missing_decision"], replayed(row)["models"].values.map { |model| model["status"] }.uniq
+  end
+
+  def replayed(row)
+    ZeroXDA::TradingLab::QuantReplay.call([JSON.parse(JSON.generate(row))]).fetch("windows").first
   end
 
   def test_settlement_survives_failed_polls
