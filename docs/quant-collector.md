@@ -44,6 +44,11 @@ the net result plus and minus two standard errors. A range that contains zero is
 not evidence of profit or loss, and four models are compared at once, so one of
 them can look good by chance. Below 30 trades there is no verdict.
 
+In the production image the directory is `/var/lib/quant`, the mount point of the
+capture's volume. The workload is declared in `aiaiaiai-org/infra`. Run the
+**Request quant report** workflow to read its report. The answer is public and
+holds totals only.
+
 ## Collect one window from a relay
 
 Run `bundle exec ruby bin/trading-lab collect-quant START_EPOCH AUDIT_PATH [SOURCE]`
