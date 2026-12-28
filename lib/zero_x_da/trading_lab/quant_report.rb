@@ -32,7 +32,11 @@ module ZeroXDA
           end
           lost << name.to_i
         end
-        raise ArgumentError, "no recorded windows in #{root}" if rows.empty?
+        # With nothing to replay, the counts and reasons are all there is to explain why.
+        if rows.empty?
+          return { "windows" => { "recorded" => 0, "rejected" => reasons.values.sum, "unfinished" => unfinished,
+                                  "rejected_reasons" => reasons } }
+        end
         report(rows, reasons, unfinished, lost)
       end
 

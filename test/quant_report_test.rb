@@ -54,7 +54,18 @@ class QuantReportTest < Minitest::Test
     assert_equal [-25.62, 25.62], Report.result({}, [2.0, -2.0] * 20)["luck_range"]
   end
 
-  def test_nothing_recorded_is_an_error
-    Dir.mktmpdir { |root| assert_raises(ArgumentError) { Report.call(root) } }
+  def test_nothing_recorded_still_reports_the_reasons
+    Dir.mktmpdir do |root|
+      assert_equal({ "windows" => { "recorded" => 0, "rejected" => 0, "unfinished" => 0, "rejected_reasons" => {} } }, Report.call(root))
+      store(root, 300, "rejected", "connection failed: Errno::ETIMEDOUT\n")
+      store(root, 600, "rejected", "collect-quant: no index price for second -59\n")
+      store(root, 900, "rejected", "collect-quant: no index price for second -58\n")
+      store(root, 1200, "audit.jsonl", "")
+      out, status = Open3.capture2(RbConfig.ruby, File.expand_path("../bin/trading-lab", __dir__), "quant-report", root)
+      assert status.success?
+      assert_equal({ "recorded" => 0, "rejected" => 3, "unfinished" => 1,
+                     "rejected_reasons" => { "connection failed: Errno::ETIMEDOUT" => 1, "no index price for second -N" => 2 } },
+                   JSON.parse(out)["windows"])
+    end
   end
 end
