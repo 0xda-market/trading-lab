@@ -113,7 +113,7 @@ class QuantCaptureTest < Minitest::Test
 
   def test_a_service_notice_is_not_a_gap
     feed = Feed.new(updates)
-    feed.push('{"event":"notice","code":"64008","msg":"The connection will soon be closed for a service upgrade."}')
+    feed.push('{"event":"notice","msg":"WebSocket port 8443 will be retired soon. Please migrate to port 443.","code":"64010","connId":"8d1f31b5"}')
     assert_equal relay(Feed.new(updates)), relay(feed)
   end
 

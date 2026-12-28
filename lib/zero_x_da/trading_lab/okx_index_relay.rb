@@ -14,7 +14,7 @@ module ZeroXDA
     # The price of a second is the last index update stamped at or before it. It is written
     # once a newer update proves nothing earlier is missing, or after GRACE_MS.
     class OkxIndexRelay
-      URL = "wss://ws.okx.com:8443/ws/v5/public"
+      URL = "wss://ws.okx.com/ws/v5/public"
       INDEX = "BTC-USD"
       WINDOW = 60
       # Observed delivery lag is 90-190 ms. The collector accepts a second for 250 ms.
