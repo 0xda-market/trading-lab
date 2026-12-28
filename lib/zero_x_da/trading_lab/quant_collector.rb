@@ -63,9 +63,14 @@ module ZeroXDA
         raise Gap, "missing opening TWAP" unless @opening
         raise Gap, "incomplete spot series" unless @ticks.size == 61
         raise Gap, "flat minute" if @ticks.map { |t| t.last.to_f }.uniq.size == 1
-        # A stalled collector cannot claim it made a decision before it resumed.
+        # A decision after the deadline cannot be backdated, so there is none. The window is kept
+        # without a trade, as when the book is late.
         decided = clock
-        raise Gap, "decision deadline exceeded" if decided > deadline
+        if decided > deadline
+          log("book_gap", "late decision") if @decision
+          @decision = nil
+          decided = deadline
+        end
         execution = snapshot(decided + ORDER_MS)
         read_feed(input, @base + 310_000, closing: true)
         raise Gap, "missing closing TWAP" unless @closing

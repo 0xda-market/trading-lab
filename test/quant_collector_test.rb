@@ -26,11 +26,12 @@ class QuantCollectorTest < Minitest::Test
                 "resolutionMechanism" => "oracle", "umaResolutionStatuses" => "[]" }
     @books_delay = 0
     @stall_at = @resume_at = nil
+    @drift = 0
     @bad_polls = 0
     @events = [event(0, true)] + (187..247).map { |i| event(i, false) } + [event(300, true)]
     @age = 50
     @exponent = 1
-    @collector = Collector.new(START, now: -> { @now }, wait: ->(s) { @now += (s * 1000).round },
+    @collector = Collector.new(START, now: -> { @now += @drift }, wait: ->(s) { @now += (s * 1000).round },
                                audit: @audit, http: method(:request), background: method(:background))
   end
 
@@ -181,10 +182,23 @@ class QuantCollectorTest < Minitest::Test
     @books_delay = 990
     @stall_at = BASE + 247_990
     @resume_at = BASE + 248_400
-    error = assert_raises(Collector::Gap) { @collector.capture(self) }
-    assert_equal "decision deadline exceeded", error.message
-    assert_equal "rejected", JSON.parse(@audit.string.lines.last)["kind"]
-    refute_includes @audit.string, '"kind":"accepted"'
+    row = @collector.capture(self)
+    assert_untraded row
+    assert_includes @audit.string, "late decision"
+  end
+
+  # A real clock has moved on by the time the deadline is noticed.
+  def test_late_book_keeps_the_window_on_a_moving_clock
+    @drift = 1
+    @books_delay = 3_000
+    assert_untraded @collector.capture(self)
+    assert_includes @audit.string, "late book"
+  end
+
+  def assert_untraded(row)
+    assert_nil row["decision"]
+    assert_equal BASE + 248_000, row["decision_ms"]
+    assert_equal ["missing_decision"], replayed(row)["models"].values.map { |model| model["status"] }.uniq
   end
 
   def replayed(row)
