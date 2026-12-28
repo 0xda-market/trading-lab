@@ -14,7 +14,7 @@ module ZeroXDA
     # The price of a second is the last index update stamped at or before it. It is written
     # once a newer update proves nothing earlier is missing, or after GRACE_MS.
     class OkxIndexRelay
-      URL = "wss://ws.okx.com:8443/ws/v5/public"
+      URL = "wss://ws.okx.com/ws/v5/public"
       INDEX = "BTC-USD"
       WINDOW = 60
       # Observed delivery lag is 90-190 ms. The collector accepts a second for 250 ms.
@@ -64,15 +64,21 @@ module ZeroXDA
 
       def receive(message)
         frame = JSON.parse(message)
-        raise Gap, "unexpected frame" unless frame.is_a?(Hash)
-        raise Gap, "OKX rejected the subscription" if frame["event"] == "error"
-        return if frame["event"] == "subscribe"
+        raise Gap, unexpected(message) unless frame.is_a?(Hash)
+        raise Gap, "OKX rejected the subscription: #{frame['code']}" if frame["event"] == "error"
+        # Acknowledgements and service notices carry no price. A gap in prices fails on its own.
+        return if frame.key?("event")
         data = frame["data"]
-        raise Gap, "unexpected frame" unless frame["arg"].is_a?(Hash) && frame["arg"].slice("channel", "instId") == CHANNEL &&
+        raise Gap, unexpected(message) unless frame["arg"].is_a?(Hash) && frame["arg"].slice("channel", "instId") == CHANNEL &&
           data.is_a?(Array) && data.all? { |row| row.is_a?(Hash) && row["instId"] == INDEX }
         data.each { |row| add(row["ts"], row["idxPx"]) }
       rescue JSON::ParserError
         raise Gap, "frame is not JSON"
+      end
+
+      # The rejection keeps the frame's beginning: nothing else records it.
+      def unexpected(message)
+        "unexpected frame #{message[0, 200].inspect}"
       end
 
       def add(stamp, price)
