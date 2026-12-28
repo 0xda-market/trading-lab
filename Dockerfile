@@ -17,6 +17,8 @@ WORKDIR /app
 ENV PORT=1927 RACK_ENV=production
 COPY --from=build /usr/local/bundle /usr/local/bundle
 COPY --from=build /app /app
+# An empty volume mounted here takes this owner and mode, which capture-quant requires.
+RUN install -d -o 10001 -g 10001 -m 0700 /var/lib/quant
 USER 10001:10001
 EXPOSE 1927
 CMD ["bundle", "exec", "puma", "-C", "config/puma.rb", "config.ru"]
