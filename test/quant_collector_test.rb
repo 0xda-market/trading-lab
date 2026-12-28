@@ -25,6 +25,7 @@ class QuantCollectorTest < Minitest::Test
                 # Resolution fields as returned by the live API. It sends no umaResolutionStatus.
                 "resolutionMechanism" => "oracle", "umaResolutionStatuses" => "[]" }
     @books_delay = 0
+    @stall_at = @resume_at = nil
     @bad_polls = 0
     @events = [event(0, true)] + (187..247).map { |i| event(i, false) } + [event(300, true)]
     @age = 50
@@ -51,6 +52,10 @@ class QuantCollectorTest < Minitest::Test
   def wait_readable(seconds)
     limit = @now + (seconds * 1000).round
     @now = [@now, [limit, @events.first.first].min].max
+    if @stall_at && @now >= @stall_at
+      @now = @resume_at
+      @stall_at = nil
+    end
     @now >= @events.first.first
   end
 
@@ -155,17 +160,31 @@ class QuantCollectorTest < Minitest::Test
   end
 
   def test_slow_last_price_keeps_the_window_for_a_second
-    @events[-2][0] = BASE + 247_990
-    row = @collector.capture(self)
-    assert_equal BASE + 247_990, row["ticks"].last[1]
-    assert_equal BASE + 247_000, row["decision"]["ms"]
-    assert_equal [BASE + 247_990, BASE + 248_490], [row["decision_ms"], row["execution"]["ms"]]
-    assert_equal BASE + 247_990, replayed(row)["decision_ms"]
+    [247_990, 247_999, 248_000].each do |offset|
+      setup
+      received = BASE + offset
+      @events[-2][0] = received
+      row = @collector.capture(self)
+      assert_equal received, row["ticks"].last[1]
+      assert_equal BASE + 247_000, row["decision"]["ms"]
+      assert_equal [received, received + 500], [row["decision_ms"], row["execution"]["ms"]]
+      assert_equal received, replayed(row)["decision_ms"]
+    end
 
     setup
     @events[-2][0] = BASE + 248_001
     error = assert_raises(Collector::Gap) { @collector.capture(self) }
     assert_equal "incomplete spot series", error.message
+  end
+
+  def test_scheduler_stall_cannot_backdate_decision
+    @books_delay = 990
+    @stall_at = BASE + 247_990
+    @resume_at = BASE + 248_400
+    error = assert_raises(Collector::Gap) { @collector.capture(self) }
+    assert_equal "decision deadline exceeded", error.message
+    assert_equal "rejected", JSON.parse(@audit.string.lines.last)["kind"]
+    refute_includes @audit.string, '"kind":"accepted"'
   end
 
   def replayed(row)

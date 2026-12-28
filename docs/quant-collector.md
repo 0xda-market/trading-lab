@@ -92,8 +92,11 @@ Settlement time is local confirmation, not exchange execution time.
 An absent, slow or stale book produces null, an empty side stays null.
 The decision book is requested in the background while ticks are still read.
 The decision is made once the last tick and that book are in, at most a second
-after start + 247. The execution book is requested 500 ms after the decision and
-also has a second to arrive.
+after start + 247. The cutoff includes complete records already buffered at that
+moment. If the collector is suspended and only makes the decision after the
+cutoff, the window is rejected: its decision time cannot be backdated.
+The execution book is requested 500 ms after the decision and also has a second
+to arrive.
 Only linear fee schedules with positive rate and minimum size at most five
 are supported. A gap or duplicate audit path exits 5 without a replay row.
 Check audit rejection counts against all scheduled windows before scoring.

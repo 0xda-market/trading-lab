@@ -60,10 +60,12 @@ module ZeroXDA
         raise Gap, "late discovery" if clock >= @base
         deadline = @base + 247_000 + PATIENCE_MS
         read_feed(input, deadline)
-        decided = [clock, deadline].min
         raise Gap, "missing opening TWAP" unless @opening
         raise Gap, "incomplete spot series" unless @ticks.size == 61
         raise Gap, "flat minute" if @ticks.map { |t| t.last.to_f }.uniq.size == 1
+        # A stalled collector cannot claim it made a decision before it resumed.
+        decided = clock
+        raise Gap, "decision deadline exceeded" if decided > deadline
         execution = snapshot(decided + ORDER_MS)
         read_feed(input, @base + 310_000, closing: true)
         raise Gap, "missing closing TWAP" unless @closing
@@ -260,11 +262,14 @@ module ZeroXDA
         loop do
           current = clock
           poll_decision(current) unless closing
-          break if current >= deadline || (closing ? @closing : ready?)
+          break if current > deadline || (closing ? @closing : ready?)
           wake = closing || @attempted ? deadline : @base + 247_000
           wake = [wake, current + POLL_MS].min if @pending
           if (line = buffer.slice!(/\A[^\n]*\n/))
             observe(JSON.parse(line), current)
+          elsif current == deadline
+            # Complete buffered records are valid at the cutoff; do not wait for more.
+            break
           elsif input.wait_readable((wake - current) / 1000.0)
             chunk = input.read_nonblock(8192, exception: false)
             raise Gap, "relay disconnected" if chunk.nil?
