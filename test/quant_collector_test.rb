@@ -64,8 +64,9 @@ class QuantCollectorTest < Minitest::Test
 
   def response(url, body)
     case url
-    when "#{Collector::GAMMA}/markets/slug/btc-updown-5m-#{START}"
-      closed = @now >= BASE + 300_000
+    when %r{\A#{Regexp.escape(Collector::GAMMA)}/markets/slug/btc-updown-5m-#{START}(\?_=\d+)?\z}
+      # The live CDN returns the first answer for a URL again for five minutes.
+      closed = (@cached ||= {}).fetch(url) { @cached[url] = @now >= BASE + 300_000 }
       raise Collector::Unavailable, "HTTP 502" if closed && (@bad_polls -= 1) >= 0
       @market.merge("closed" => closed, "resolutionStatus" => closed ? "resolved" : "active",
                     "automaticallyResolved" => closed ? true : nil)

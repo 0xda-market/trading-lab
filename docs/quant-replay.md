@@ -17,6 +17,9 @@ The adapter must verify the rule and both official averages. No feed is fetched 
 - `ticks` contains 61 consecutive one-second observations ending at start + 247.
   Each tuple contains source epoch seconds, receipt epoch milliseconds, and BTC/USD
   as a decimal string. Use underlying spot samples, never rolling averages as spot.
+- `source` is `chainlink` when absent. With `okx-proxy` the averages and ticks come
+  from the OKX index, so `outcome` (`up` or `down`) must hold the official result and
+  decides the window. One file must not mix sources. See `quant-collector.md`.
 - `decision` and `execution` are top-of-book snapshots with `ms`, `source_ms` and
   up/down pairs of decimal ask and available shares. `ms` is when the adapter
   captured the book state and `source_ms` is when that state last changed.

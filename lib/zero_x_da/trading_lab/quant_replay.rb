@@ -22,27 +22,38 @@ module ZeroXDA
       EDGE = BigDecimal("0.02")
       ZERO = BigDecimal("0")
 
-      def self.call(rows, holdout_at:)
+      # Without a cutoff every window belongs to one phase, `all`, with one account per model.
+      def self.call(rows, holdout_at: nil)
         new.run(rows, holdout_at)
       end
 
       def run(rows, cutoff)
-        check(cutoff.is_a?(Integer) && cutoff.positive? && (cutoff % 300).zero?, "cutoff must be a positive multiple of 300")
+        check(cutoff.nil? || (cutoff.is_a?(Integer) && cutoff.positive? && (cutoff % 300).zero?), "cutoff must be a positive multiple of 300")
         previous = settled = 0
+        source = nil
+        mismatches = 0
         results = []
         groups = {}
-        missing = { "development" => 0, "holdout" => 0 }
+        missing = (cutoff ? %w[development holdout] : %w[all]).to_h { |name| [name, 0] }
         rows.each_with_index do |row, index|
           check(row.is_a?(Hash) && row["rule"] == "btc-usd-chainlink-60s-up-gte", "unsupported rule")
+          origin = row.fetch("source", "chainlink")
+          check(%w[chainlink okx-proxy].include?(origin), "unsupported source")
+          check((source ||= origin) == origin, "sources must not be mixed")
           start = timestamp(row.fetch("start"))
           check((start % 300).zero?, "start is not aligned to 300 seconds")
           check(start >= previous, "duplicate or out-of-order window")
-          if previous.positive?
+          if previous.positive? && cutoff.nil?
+            missing["all"] += (start - previous) / 300
+          elsif previous.positive?
             missing["development"] += [([start, cutoff].min - previous) / 300, 0].max
             missing["holdout"] += [(start - [previous, cutoff].max) / 300, 0].max
           end
           previous = start + 300
-          phase = start >= cutoff ? "holdout" : "development"
+          phase = if cutoff.nil? then "all"
+                  elsif start >= cutoff then "holdout"
+                  else "development"
+                  end
           accounts = groups[phase] ||= MODELS.to_h { |name| [name, Account.new] }
           time = previous - HORIZON
           strike = decimal(row.fetch("opening_twap"))
@@ -67,7 +78,13 @@ module ZeroXDA
           later = row.fetch("execution")
           fills = later.nil? ? nil : book(later, decision + 500, decision + 750, "execution")
           final = decimal(row.fetch("closing_twap"))
-          outcome = final >= strike ? "up" : "down"
+          outcome = observed = final >= strike ? "up" : "down"
+          if source != "chainlink"
+            # Proxy averages only approximate the oracle. The published result decides.
+            outcome = row.fetch("outcome")
+            check(%w[up down].include?(outcome), "outcome must be up or down")
+            mismatches += 1 if outcome != observed
+          end
           settled = timestamp(row.fetch("resolved_ms"))
           check(settled >= previous * 1000, "resolved before the window closed")
           details = probs.to_h do |name, p|
@@ -82,8 +99,8 @@ module ZeroXDA
         rescue KeyError, ArgumentError, TypeError, NoMethodError => e
           raise ArgumentError, "window #{index + 1}: #{e.message}"
         end
-        check(groups.size == 2, "both phases need at least one window")
-        { "schema" => "btc-quant-paper-v1", "holdout_at" => cutoff, "missing_windows" => missing,
+        check(groups.size == (cutoff ? 2 : 1), cutoff ? "both phases need at least one window" : "no windows")
+        { "schema" => "btc-quant-paper-v1", "source" => source, "proxy_mismatches" => mismatches, "holdout_at" => cutoff, "missing_windows" => missing,
           "summary" => groups.transform_values { |group| group.transform_values(&:summary) },
           "windows" => results }
       end

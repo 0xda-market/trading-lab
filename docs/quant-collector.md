@@ -1,7 +1,53 @@
-# Collect one BTC five-minute paper window
+# Collect BTC five-minute paper windows
 
-Run `bundle exec ruby bin/trading-lab collect-quant START_EPOCH AUDIT_PATH` with a
-live, trusted reference-data pipe on stdin. Start about 15 seconds before the
+## Keyless capture on the OKX index
+
+    bundle exec ruby bin/trading-lab capture-quant DIRECTORY [WINDOWS]
+
+This needs no account or key. It reads the public OKX `BTC-USD` index over
+WebSocket, derives the one-second prices and the 60-second averages, and runs one
+`collect-quant` child process per window with the source `okx-proxy`. It starts
+80 seconds before the next eligible opening, one window by default.
+
+**The index is an approximation.** Chainlink settles the market. The averages here
+come from another source, so near the threshold the proxy and the oracle can point
+to different sides. Rows therefore carry `"source":"okx-proxy"` and the official
+Polymarket result in `outcome`. `quant-replay` scores against that result, refuses
+to mix sources and counts disagreements in `proxy_mismatches`. Do not read proxy
+results as evidence for the Chainlink feed.
+
+- The price of a second is the last update stamped at or before it. It is written
+  when a newer update arrives, or 200 ms after the second. A later update is never
+  used for it. A price older than five seconds rejects the window.
+- `DIRECTORY` must exist with mode 0700. Each window gets `DIRECTORY/START` with
+  `audit.jsonl`, `stderr.log` and either `row.jsonl` or `rejected`. Concatenate only
+  `row.jsonl` files, in numeric order. An existing window directory is never reused.
+- Each window prints one status: `accepted`, `rejected: REASON`, `exists`, `missed`
+  or `failed: ERROR`. The command exits 5 unless every window was accepted.
+- There is no reconnect or backfill. Count rejected and missed windows before scoring.
+- Keep the clock synchronized. The last tick must reach the collector within 250 ms.
+
+## A week of capture and its paper result
+
+    mkdir -p -m 700 DIRECTORY
+    bundle exec ruby bin/trading-lab capture-quant DIRECTORY 2016
+    bundle exec ruby bin/trading-lab quant-report DIRECTORY
+
+2016 windows are seven days. The host must stay awake and keep its clock
+synchronized. Audit files take about 0.5 GB a week. A restart continues in the
+same directory: recorded windows are kept and the interrupted ones count as lost.
+
+`quant-report` can run at any time. It replays every recorded row in one paper
+account per model: 100 to start, at most 5 per trade, fees included. It reports
+how many windows were recorded, rejected, unfinished or absent. `luck_range` is
+the net result plus and minus two standard errors. A range that contains zero is
+not evidence of profit or loss, and four models are compared at once, so one of
+them can look good by chance. Below 30 trades there is no verdict.
+
+## Collect one window from a relay
+
+Run `bundle exec ruby bin/trading-lab collect-quant START_EPOCH AUDIT_PATH [SOURCE]`
+with a live, trusted reference-data pipe on stdin. `SOURCE` is `chainlink` (default) or `okx-proxy`. Start about 15 seconds before the
 aligned UTC epoch second. Schedule a separate process per window with its own
 pipe and audit file. Settlement polling can overlap the next window. Keep
 stdout per start, then concatenate successful rows in start order for
@@ -9,11 +55,11 @@ stdout per start, then concatenate successful rows in start order for
 
 The program exclusively creates a private audit file, reads Gamma market rules,
 CLOB market parameters and two public POST /books snapshots, and checks the
-published outcome against the two observed Chainlink averages. It has no
+published outcome against the two observed averages when the source is Chainlink. It has no
 trading API, wallet, keys or authenticated WebSocket. Logs contain price data.
 Keep captures private and check provider retention permissions before use.
 
-## Required relay
+## Required relay for Chainlink
 
 PolyBolt reference subscriptions require credentials outside Trading Lab.
 An authorized upstream relay must verify the provider, reject snapshots and
@@ -33,6 +79,7 @@ decimal places. A change to the ordering of the averages rejects the row.
 Supply boundary TWAP updates at start and end, and every spot second from
 start + 187 through +247. No interpolation or rollover from an earlier window.
 Only a matching resolved Gamma result within 235 seconds after close is kept.
+Gamma answers are cached for five minutes per URL, so each poll uses a new URL.
 A failed or unreadable settlement response is logged and polled again until then.
 Settlement time is local confirmation, not exchange execution time.
 
@@ -46,7 +93,7 @@ may reject most windows. Measure coverage before enabling sustained collection.
 
 ## Verification
 
-Run `bundle exec ruby -Itest test/quant_collector_test.rb`. The clock, network
+Run `test/quant_collector_test.rb` and `test/quant_capture_test.rb` with `bundle exec ruby -Itest`. The clock, network
 responses and relay are simulated. Validate actual rule text, fee fields,
 time synchronization, availability and resolution lag in a supervised capture
 before relying on any results.

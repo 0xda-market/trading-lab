@@ -12,7 +12,8 @@ require "zlib"
 
 module ZeroXDA
   module TradingLab
-    # One scheduled capture. The trusted relay sends only normalized Chainlink data.
+    # One scheduled capture. The trusted relay sends only normalized records of one source:
+    # `chainlink` settles the market, `okx-proxy` approximates it with the OKX index.
     # STDOUT is reserved for complete replay rows. The audit file includes rejected evidence.
     class QuantCollector
       RULE = "btc-usd-chainlink-60s-up-gte"
@@ -20,6 +21,7 @@ module ZeroXDA
       CLOB = "https://clob.polymarket.com"
       GAMMA = "https://gamma-api.polymarket.com"
       POLL_MS = 10
+      PROVIDERS = { "chainlink" => "chainlink", "okx-proxy" => "okx" }.freeze
       class Gap < StandardError; end
       # A failed or unreadable response. Another request may succeed.
       class Unavailable < Gap; end
@@ -28,9 +30,11 @@ module ZeroXDA
         raise ArgumentError, "unaligned start" unless start.positive? && (start % 300).zero?
       end
 
-      def initialize(start, audit:, now: -> { (Time.now.to_r * 1000).floor },
+      def initialize(start, audit:, source: "chainlink", now: -> { (Time.now.to_r * 1000).floor },
                      wait: ->(s) { sleep(s) }, http: nil, background: nil)
         self.class.check_start(start)
+        @provider = PROVIDERS.fetch(source) { raise ArgumentError, "source must be #{PROVIDERS.keys.join(' or ')}" }
+        @source = source
         @start, @audit, @now, @wait = start, audit, now, wait
         # http returns the raw body. background starts a request and returns a poll
         # that gives nil while it runs, then [body or error, completion time in ms].
@@ -57,7 +61,7 @@ module ZeroXDA
         execution = snapshot(@base + 247_750)
         read_feed(input, @base + 310_000, closing: true)
         raise Gap, "missing closing TWAP" unless @closing
-        resolved = confirm(market)
+        resolved, outcome = confirm(market)
         opening, closing = [@opening, @closing].map { |v| rounded(v) }
         raise Gap, "invalid TWAP" unless [opening, closing].all? { |v| BigDecimal(v).positive? }
         if (BigDecimal(opening) <=> BigDecimal(closing)) != (BigDecimal(@opening) <=> BigDecimal(@closing))
@@ -67,6 +71,8 @@ module ZeroXDA
                 "closing_twap" => closing, "resolved_ms" => resolved, "ticks" => @ticks,
                 "decision" => @decision, "execution" => execution,
                 "min_shares" => @minimum, "fee_rate" => @fee }
+        # Proxy averages cannot decide the market, so the row carries the official outcome.
+        row = row.merge("source" => @source, "outcome" => outcome) if proxy?
         log("accepted", row)
         row
       rescue Gap, KeyError, TypeError, ArgumentError, JSON::ParserError, NoMethodError => e
@@ -76,6 +82,10 @@ module ZeroXDA
       end
 
       private
+
+      def proxy?
+        @source != "chainlink"
+      end
 
       def clock
         current = @now.call
@@ -137,7 +147,8 @@ module ZeroXDA
       end
 
       def metadata
-        m = fetch("#{GAMMA}/markets/slug/#{@slug}")
+        # Gamma's CDN caches each URL for five minutes, longer than settlement takes.
+        m = fetch("#{GAMMA}/markets/slug/#{@slug}?_=#{clock}")
         description = m.fetch("description")
         id = m.fetch("conditionId")
         raise Gap, "unexpected market" unless m.fetch("slug") == @slug &&
@@ -259,12 +270,12 @@ module ZeroXDA
       end
 
       def observe(event, received)
-        raise Gap, "wrong feed" unless event.fetch("provider") == "chainlink" && event.fetch("symbol") == "btcusd"
+        raise Gap, "wrong feed" unless event.fetch("provider") == @provider && event.fetch("symbol") == "btcusd"
         ms = event.fetch("timestamp")
         raise Gap, "invalid source time" unless ms.is_a?(Integer) && ms <= received && (ms % 1000).zero?
         raise Gap, "expected a decimal string" unless event.fetch("value").is_a?(String)
         price = decimal(event.fetch("value"), oracle: true)
-        log("oracle", event.slice("provider", "symbol", "channel", "timestamp", "window_seconds", "value"))
+        log(proxy? ? "proxy" : "oracle", event.slice("provider", "symbol", "channel", "timestamp", "window_seconds", "value"))
         case event.fetch("channel")
         when "price.crypto.twap"
           raise Gap, "wrong averaging period" unless event.fetch("window_seconds") == 60
@@ -299,10 +310,12 @@ module ZeroXDA
           if market && market.fetch("closed") && market["resolutionStatus"] == "resolved"
             outcomes = JSON.parse(market.fetch("outcomes"))
             prices = JSON.parse(market.fetch("outcomePrices"))
-            winner = BigDecimal(@closing) >= BigDecimal(@opening) ? "Up" : "Down"
             raise Gap, "inconsistent settlement" unless outcomes.sort == %w[Down Up] &&
-              prices.sort == %w[0 1] && outcomes[prices.index("1")] == winner && @last <= deadline
-            return @last
+              prices.sort == %w[0 1] && @last <= deadline
+            winner = outcomes[prices.index("1")]
+            observed = BigDecimal(@closing) >= BigDecimal(@opening) ? "Up" : "Down"
+            raise Gap, "inconsistent settlement" unless proxy? || winner == observed
+            return [@last, winner.downcase]
           end
           @wait.call(10)
         end
