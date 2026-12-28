@@ -25,7 +25,7 @@ results as evidence for the Chainlink feed.
 - Each window prints one status: `accepted`, `rejected: REASON`, `exists`, `missed`
   or `failed: ERROR`. The command exits 5 unless every window was accepted.
 - There is no reconnect or backfill. Count rejected and missed windows before scoring.
-- Keep the clock synchronized. The last tick must reach the collector within 250 ms.
+- Keep the clock synchronized. The last tick must reach the collector within a second.
 
 ## A week of capture and its paper result
 
@@ -91,11 +91,14 @@ Settlement time is local confirmation, not exchange execution time.
 
 An absent, slow or stale book produces null, an empty side stays null.
 The decision book is requested in the background while ticks are still read.
+The decision is made once the last tick and that book are in, at most a second
+after start + 247. The execution book is requested 500 ms after the decision and
+also has a second to arrive.
 Only linear fee schedules with positive rate and minimum size at most five
 are supported. A gap or duplicate audit path exits 5 without a replay row.
 Check audit rejection counts against all scheduled windows before scoring.
-Missing data can bias the sample. The strict final tick and book deadlines
-may reject most windows. Measure coverage before enabling sustained collection.
+Missing data can bias the sample. A window without a decision book is recorded
+but never traded. Measure coverage before enabling sustained collection.
 
 ## Verification
 

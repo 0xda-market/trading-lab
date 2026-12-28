@@ -23,12 +23,15 @@ The adapter must verify the rule and both official averages. No feed is fetched 
 - `decision` and `execution` are top-of-book snapshots with `ms`, `source_ms` and
   up/down pairs of decimal ask and available shares. `ms` is when the adapter
   captured the book state and `source_ms` is when that state last changed.
-  `ms` must fall in the 250 ms before the decision at start + 247.250, or in the
-  interval 500–750 ms after it, respectively. The state may be at most two seconds
+  `ms` must fall between start + 247 and the decision, or in the interval
+  500–1500 ms after the decision, respectively. The state may be at most two seconds
   old, so a quiet book is valid. That limit is an untuned assumption.
   Record a side without asks as null, and a missing or older snapshot as null.
   A window without a decision snapshot is forecast but not traded.
   Never select a later favorable book.
+- `decision_ms` is when the last tick and the decision book were in, at most one
+  second after start + 247. No tick may be received later. Rows without it were
+  decided at start + 247.250.
 - Supply decimal strings for `min_shares` and `fee_rate` from the market metadata.
   The model charges shares × rate × price × (1 − price) as a cash equivalent
   rounded to five decimals. See https://docs.polymarket.com/trading/fees .

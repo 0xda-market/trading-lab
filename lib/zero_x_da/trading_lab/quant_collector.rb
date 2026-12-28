@@ -21,6 +21,10 @@ module ZeroXDA
       CLOB = "https://clob.polymarket.com"
       GAMMA = "https://gamma-api.polymarket.com"
       POLL_MS = 10
+      # The last price and each book may take this long. A slower one is not used.
+      PATIENCE_MS = 1_000
+      # The paper order reaches the market this long after the decision.
+      ORDER_MS = 500
       PROVIDERS = { "chainlink" => "chainlink", "okx-proxy" => "okx" }.freeze
       class Gap < StandardError; end
       # A failed or unreadable response. Another request may succeed.
@@ -54,11 +58,13 @@ module ZeroXDA
         configure(info)
         raise Gap, "market not active" unless market["active"] == true && market["closed"] == false
         raise Gap, "late discovery" if clock >= @base
-        read_feed(input, @base + 247_250)
+        deadline = @base + 247_000 + PATIENCE_MS
+        read_feed(input, deadline)
+        decided = [clock, deadline].min
         raise Gap, "missing opening TWAP" unless @opening
         raise Gap, "incomplete spot series" unless @ticks.size == 61
         raise Gap, "flat minute" if @ticks.map { |t| t.last.to_f }.uniq.size == 1
-        execution = snapshot(@base + 247_750)
+        execution = snapshot(decided + ORDER_MS)
         read_feed(input, @base + 310_000, closing: true)
         raise Gap, "missing closing TWAP" unless @closing
         resolved, outcome = confirm(market)
@@ -69,7 +75,7 @@ module ZeroXDA
         end
         row = { "rule" => RULE, "start" => @start, "opening_twap" => opening,
                 "closing_twap" => closing, "resolved_ms" => resolved, "ticks" => @ticks,
-                "decision" => @decision, "execution" => execution,
+                "decision_ms" => decided, "decision" => @decision, "execution" => execution,
                 "min_shares" => @minimum, "fee_rate" => @fee }
         # Proxy averages cannot decide the market, so the row carries the official outcome.
         row = row.merge("source" => @source, "outcome" => outcome) if proxy?
@@ -193,7 +199,7 @@ module ZeroXDA
       def snapshot(target)
         until_ms(target)
         guard_book do
-          raise Gap, "missed capture interval" unless clock.between?(target, target + 250)
+          raise Gap, "missed capture interval" unless clock.between?(target, target + PATIENCE_MS)
           url, body = books_request
           raw = @http.call(url, body)
           read_books(raw, clock, target)
@@ -209,7 +215,7 @@ module ZeroXDA
 
       def read_books(raw, captured, target)
         books = parse("#{CLOB}/books", raw)
-        raise Gap, "late book" if captured > target + 250
+        raise Gap, "late book" if captured > target + PATIENCE_MS
         raise Gap, "wrong books" unless books.size == 2 &&
           books.map { |book| book.fetch("asset_id") }.sort == @ids.values.sort
         sources = []
@@ -233,7 +239,7 @@ module ZeroXDA
         if !@attempted && current >= target
           @attempted = true
           guard_book do
-            raise Gap, "missed capture interval" if current > target + 250
+            raise Gap, "missed capture interval" if current > target + PATIENCE_MS
             @pending = @background.call(*books_request)
           end
         elsif @pending
@@ -254,7 +260,7 @@ module ZeroXDA
         loop do
           current = clock
           poll_decision(current) unless closing
-          break if current >= deadline || (closing && @closing)
+          break if current >= deadline || (closing ? @closing : ready?)
           wake = closing || @attempted ? deadline : @base + 247_000
           wake = [wake, current + POLL_MS].min if @pending
           if (line = buffer.slice!(/\A[^\n]*\n/))
@@ -267,6 +273,11 @@ module ZeroXDA
           end
         end
         poll_decision(@last, final: true) unless closing
+      end
+
+      # The last price is in, and so is the decision book, unless its request failed.
+      def ready?
+        @ticks.size == 61 && @attempted && !@pending
       end
 
       def observe(event, received)
@@ -289,7 +300,7 @@ module ZeroXDA
           return unless (ms - @base).between?(187_000, 247_000)
           raise Gap, "missing or reordered tick" unless ms == @base + 187_000 + @ticks.size * 1000
           raise Gap, "invalid BTC price" unless BigDecimal(rounded(price)).positive?
-          raise Gap, "late tick" if received > @base + 247_250
+          raise Gap, "late tick" if received > @base + 247_000 + PATIENCE_MS
           @ticks << [ms / 1000, received, rounded(price)]
         else
           raise Gap, "unsupported channel"

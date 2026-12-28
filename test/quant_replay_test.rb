@@ -57,6 +57,32 @@ class QuantReplayTest < Minitest::Test
     end
   end
 
+  def test_the_decision_waits_for_slow_data_but_not_past_a_second
+    row = @rows.first
+    last = row["ticks"].last.first * 1000
+    row["ticks"].last[1] = last + 900
+    row["decision_ms"] = last + 950
+    row["decision"].merge!("ms" => last + 940, "source_ms" => last)
+    row["execution"].merge!("ms" => last + 1_450, "source_ms" => last)
+    assert_equal last + 950, replay["windows"].first["decision_ms"]
+    assert_equal "paper_fill", replay["windows"].first.dig("models", "raw", "status")
+    row["execution"].merge!("ms" => last + 2_450, "source_ms" => last + 1_000)
+    assert_equal "paper_fill", replay["windows"].first.dig("models", "raw", "status")
+
+    original = JSON.generate(@rows)
+    { "within a second" => ->(r) { r["decision_ms"] = last + 1_001 },
+      "causal interval" => ->(r) { r["ticks"].last[1] = last + 951 },
+      "decision book was captured outside" => ->(r) { r["decision"]["ms"] = last + 951 },
+      "execution book was captured outside" => ->(r) { r["execution"].merge!("ms" => last + 1_449, "source_ms" => last) } }.each do |reason, change|
+      @rows = JSON.parse(original)
+      change.call(@rows.first)
+      assert_includes assert_raises(ArgumentError) { replay }.message, reason
+    end
+    @rows = JSON.parse(original)
+    @rows.first["execution"]["ms"] = last + 2_451
+    assert_includes assert_raises(ArgumentError) { replay }.message, "execution book was captured outside"
+  end
+
   # Closed-form values, computed independently of the replay for the path below.
   PINNED = { "raw" => 0.5600357671914808, "kalman_bs" => 0.516644049547844, "kalman_twap" => 0.5146300123846093 }.freeze
 
