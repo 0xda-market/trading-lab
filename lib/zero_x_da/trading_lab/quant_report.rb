@@ -1,0 +1,72 @@
+# frozen_string_literal: true
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MIT
+
+require "json"
+require "time"
+require_relative "quant_replay"
+
+module ZeroXDA
+  module TradingLab
+    # The paper result of everything capture-quant has recorded in one directory.
+    module QuantReport
+      # Fewer trades than this are not enough for a normal approximation.
+      MIN_TRADES = 30
+
+      module_function
+
+      def call(root)
+        rows = []
+        reasons = Hash.new(0)
+        lost = []
+        unfinished = 0
+        Dir.children(root).grep(/\A\d+\z/).sort_by(&:to_i).each do |name|
+          row, rejected = %w[row.jsonl rejected].map { |file| File.join(root, name, file) }
+          if File.file?(row)
+            rows << JSON.parse(File.read(row))
+            next
+          elsif File.file?(rejected)
+            reasons[File.read(rejected).strip.delete_prefix("collect-quant: ").gsub(/\d+/, "N")] += 1
+          else
+            unfinished += 1
+          end
+          lost << name.to_i
+        end
+        raise ArgumentError, "no recorded windows in #{root}" if rows.empty?
+        report(rows, reasons, unfinished, lost)
+      end
+
+      def report(rows, reasons, unfinished, lost)
+        replay = QuantReplay.call(rows)
+        first, last = rows.values_at(0, -1).map { |row| row["start"] }
+        { "windows" => { "first" => Time.at(first).utc.iso8601, "last" => Time.at(last).utc.iso8601,
+                         "recorded" => rows.size, "rejected" => reasons.values.sum, "unfinished" => unfinished,
+                         # Windows between the first and last recorded one that left no directory.
+                         "absent" => replay.dig("missing_windows", "all") - lost.count { |start| start.between?(first, last) },
+                         "rejected_reasons" => reasons },
+          "source" => replay["source"], "proxy_mismatches" => replay["proxy_mismatches"],
+          "start_balance" => QuantReplay::INITIAL.to_s("F"), "trade_limit" => QuantReplay::LIMIT.to_s("F"),
+          "models" => replay.dig("summary", "all").to_h do |name, summary|
+            trades = replay["windows"].filter_map { |window| window.dig("models", name, "pnl")&.to_f }
+            [name, result(summary, trades)]
+          end }
+      end
+
+      def result(summary, trades)
+        net = trades.sum
+        range = if trades.size >= MIN_TRADES
+                  mean = net / trades.size
+                  spread = 2 * Math.sqrt(trades.sum { |pnl| (pnl - mean)**2 } / (trades.size - 1) * trades.size)
+                  [(net - spread).round(2), (net + spread).round(2)]
+                end
+        verdict = if range.nil? then "too few trades"
+                  elsif range.first.positive? then "above zero"
+                  elsif range.last.negative? then "below zero"
+                  else "within luck"
+                  end
+        summary.slice("fills", "wins", "net_pnl", "fees", "max_drawdown", "statuses")
+               .merge("luck_range" => range, "verdict" => verdict)
+      end
+    end
+  end
+end

@@ -27,6 +27,23 @@ results as evidence for the Chainlink feed.
 - There is no reconnect or backfill. Count rejected and missed windows before scoring.
 - Keep the clock synchronized. The last tick must reach the collector within 250 ms.
 
+## A week of capture and its paper result
+
+    mkdir -p -m 700 DIRECTORY
+    bundle exec ruby bin/trading-lab capture-quant DIRECTORY 2016
+    bundle exec ruby bin/trading-lab quant-report DIRECTORY
+
+2016 windows are seven days. The host must stay awake and keep its clock
+synchronized. Audit files take about 0.5 GB a week. A restart continues in the
+same directory: recorded windows are kept and the interrupted ones count as lost.
+
+`quant-report` can run at any time. It replays every recorded row in one paper
+account per model: 100 to start, at most 5 per trade, fees included. It reports
+how many windows were recorded, rejected, unfinished or absent. `luck_range` is
+the net result plus and minus two standard errors. A range that contains zero is
+not evidence of profit or loss, and four models are compared at once, so one of
+them can look good by chance. Below 30 trades there is no verdict.
+
 ## Collect one window from a relay
 
 Run `bundle exec ruby bin/trading-lab collect-quant START_EPOCH AUDIT_PATH [SOURCE]`
