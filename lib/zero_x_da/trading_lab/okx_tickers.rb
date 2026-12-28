@@ -12,7 +12,7 @@ module ZeroXDA
     # It reports the last trade and the best bid and ask, pushed at most every 100 ms when
     # something changed. It is not every trade and not order book depth.
     module OkxTickers
-      URL = "wss://ws.okx.com:8443/ws/v5/public"
+      URL = "wss://ws.okx.com/ws/v5/public"
       SOURCE = "okx.tickers"
       DEFAULT_INSTRUMENTS = %w[BTC-USDT ETH-USDT BTC-USDT-SWAP ETH-USDT-SWAP].freeze
       INSTRUMENT = /\A[A-Z0-9]{1,20}-[A-Z0-9]{2,10}(?:-SWAP)?\z/
