@@ -12,7 +12,7 @@ module ZeroXDA
   module TradingLab
     # Makes one paper hint per five-minute window in the background, looks at the book again after
     # a person's reaction time, and settles the window with OKX's own result. It never orders anything.
-    # Windows without a bet are recorded the same way: they show whether the model or the market knows more.
+    # Windows without a bet are recorded the same way, so that another rule can be judged on them later.
     class QuantHints
       TABLE = "#{ResearchStore::SCHEMA}.quant_hints"
       # A hint or a price that is this late is not used: it would describe another moment.
@@ -75,7 +75,6 @@ module ZeroXDA
           "account" => QuantHint.account(bets),
           # The daily loss limit protects a person, but it also hides most of the evidence.
           "account_without_limit" => QuantHint.account(all),
-          "forecast" => QuantHint.forecast(forecasts),
           "recent" => bets.last(RECENT).reverse.map { |bet| recent(bet) } }
       end
 
@@ -144,15 +143,6 @@ module ZeroXDA
 
       def sent(purchases)
         purchases.select { |bet| bet["hint"]["status"] == "bet" }
-      end
-
-      # The model's chance of Up, the middle of the market's best prices for it, and what happened.
-      def forecasts
-        query(<<~SQL).map { |row| [row["model"].to_f, (row["up"].to_f + 1 - row["down"].to_f) / 2, row["outcome"] == "up" ? 1 : 0] }
-          SELECT h.data->>'p_up' AS model, h.data#>>'{asks,up,0,0}' AS up, h.data#>>'{asks,down,0,0}' AS down, r.data->>'outcome' AS outcome
-          FROM #{TABLE} h JOIN #{TABLE} r ON r.start = h.start AND r.kind = 'result'
-          WHERE h.kind = 'hint' AND h.data#>>'{asks,up,0,0}' IS NOT NULL AND h.data#>>'{asks,down,0,0}' IS NOT NULL ORDER BY h.start
-        SQL
       end
 
       # The book as it was, best prices first.

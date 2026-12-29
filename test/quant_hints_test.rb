@@ -64,21 +64,6 @@ class QuantHintsTest < Minitest::Test
     assert_equal(-d("0.928") - d(fill["fee"]), Hint.pnl(hint, fill, "down"))
   end
 
-  def test_the_forecast_is_compared_with_the_market_and_judged_on_whole_weeks
-    # The model says 0.8 and the market 0.7 while Up comes 8 times in 10.
-    week = Array.new(Hint::WEEK) { |i| [0.8, 0.7, i % 10 < 8 ? 1 : 0] }
-    early = Hint.forecast(week.drop(1))
-    assert_nil early["better"], "no verdict before a week is complete"
-    assert_equal [2015, 0.16, 0.17], [early["windows"], early["model"].round(3), early["market"].round(3)]
-    assert_in_delta(-0.01, early["difference"], 0.001)
-    assert_equal "model", Hint.forecast(week)["better"]
-    assert_equal "market", Hint.forecast(week.map { |model, market, up| [market, model, up] })["better"]
-    assert_equal "no difference", Hint.forecast(week.map { |model, _, up| [model, model, up] })["better"]
-    # The unfinished second week changes the scores but not the verdict.
-    assert_equal "model", Hint.forecast(week + Array.new(2000) { [0.0, 1.0, 1] })["better"]
-    assert_equal({ "windows" => 0, "judged_every" => 2016, "better" => nil }, Hint.forecast([]))
-  end
-
   # --- the public client ------------------------------------------------------------------------
 
   def client(answers)
@@ -197,8 +182,6 @@ class QuantHintsTest < Minitest::Test
     contracts = BigDecimal(hint["contracts"])
     assert_equal contracts - contracts * d("0.55") - (contracts * Hint.fee(d("0.55"))).round(5), d(summary.dig("account", "net_pnl"))
     assert_equal ["0.55", "up"], summary["recent"].first.values_at("paid", "outcome")
-    # The middle of 0.50 and 1 - 0.96 against an outcome of 1.
-    assert_equal [1, (0.73**2).round(4)], summary["forecast"].values_at("windows", "market")
     assert_equal({ "first" => "2026-12-29T17:20:00Z", "hinted" => 1, "due" => 1 }, summary["windows"])
     assert_raises(Lab::ResearchStore::Unavailable) { @store.with { |db| db.exec("DELETE FROM trading_lab.quant_hints") } }
     assert_empty @errors.string
@@ -231,8 +214,7 @@ class QuantHintsTest < Minitest::Test
     at(310)
     assert_equal [[0, "hint"], [0, "later"], [0, "result"]], kinds
     assert_equal ["skip", nil, nil], [@hints.current(Time.at(T0 + 182))["status"], data(0, "later")["price"], data(0, "result")["pnl"]]
-    summary = @hints.summary(@time)
-    assert_equal [0, 0, 1], [summary.dig("account", "bets"), summary.dig("account_without_limit", "bets"), summary.dig("forecast", "windows")]
+    assert_equal [0, 0], %w[account account_without_limit].map { |name| @hints.summary(@time).dig(name, "bets") }
   end
 
   def test_two_services_during_a_release_keep_one_hint

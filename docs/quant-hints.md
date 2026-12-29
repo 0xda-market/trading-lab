@@ -15,8 +15,8 @@ Down at 0.70. All data is public and needs no key.
    opening price, the index, 61 finished one-minute closes and the book. The chance
    of Up is a zero-drift normal distribution with the volatility of the last hour.
 2. There is something to buy when the book sells the whole amount with an edge of at
-   least 0.05 per contract after the fee. `limit` is the highest price that leaves
-   this edge. `contracts` cost at most 1 USDT at that price, fee included.
+   least 0.05 per contract after the fee. `limit` is the highest whole cent that
+   leaves this edge. `contracts` cost at most 1 USDT at that price, fee included.
 3. **20 seconds later** the book is read again. The paper purchase is made at that
    price, or not at all if it is above `limit`. This stands for a person's reaction.
 4. After the end OKX's own result settles the window.
@@ -43,31 +43,33 @@ history of its books, so another rule can only be judged on what is stored here.
 - `account_without_limit`: the same with the paused bets. The daily limit protects a
   person, but it hides evidence: a simulation without any edge at the prices of the
   check below stopped on 86% of the days, after a median of 15 bets.
-- `forecast`: mean squared errors of the model's chance and of the middle of the
-  market's best prices, over every window with both prices. Lower is better.
-  `difference` is model minus market, `error` two standard errors of it. `better` is
-  `model`, `market` or `no difference`, judged on whole weeks of 2016 windows only,
-  and `null` before the first.
 - `windows`: `hinted` of `due` windows. `today`: the UTC day. `recent`: the last 20 bets.
 
-**No real money should follow these hints** unless `forecast.better` is `model` and
-`account_without_limit` is above its `luck`. The forecast answers first: a bet of
-1 USDT swings by almost 3 USDT, so an edge of 5% of the stake takes months to show
-in money. The middle of a wide spread is a rough market price, so the forecast alone
-is not enough either.
+**No real money should follow these hints** before `account_without_limit` has a
+`net_pnl` above its `luck`. Look at whole weeks only: a result that is watched all the
+time leaves the reach of luck by chance.
+
+At the rate of the check below, a week has about 900 bets and a luck of about ±170 USDT,
+or 19% of the stake per bet.
+The model claims far more than that for itself (56% for its median bet), so a week can
+show whether a good part of the claim is true. An edge of 5% would take three months.
 
 ## What is known before the first hint
 
 A check on 1,094 past windows (2026-12-25 to 2026-12-29) found the chances
-reasonably calibrated: score 0.146 for this model. On the 407 windows with a
-trade in the 30 seconds before the hint, the model scored 0.142 and that last trade
-0.147. The difference is within its error (±0.007), so **no edge over the market is
+reasonably calibrated, with a mean squared error of 0.146. On the 407 windows with a
+trade in the 30 seconds before the hint, the error was 0.142 for the model and 0.147
+for that last trade. The difference is within its uncertainty (±0.007), so **no edge over the market is
 shown**. Simulated purchases at later trades ended within luck at every threshold tried.
 The volatility of an hour was picked among four variants on the same data.
 
 The market is thin: in windows with any trade, a median of about 5 USDT changed hands
 between 10 and 40 seconds after the moment of a hint. The fee rate of 0.045 is from
 OKX's notice of May 2026; a settlement fee, if any, is not included.
+
+OKX's demo trading is no rehearsal for these contracts. It lists them, but on
+2026-12-29 its book was empty and none of the last 36 windows had a trade, while every
+one of them had trades in the live market. Paper purchases at the live book are closer.
 
 <!-- © 2026 aiaiaiai · aiaiaiai.org -->
 <!-- SPDX-License-Identifier: MIT -->
