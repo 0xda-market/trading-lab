@@ -27,6 +27,9 @@ module ZeroXDA
       STAKE = BigDecimal("1")
       # No more bets on a UTC day that has lost this much.
       DAILY_LOSS = BigDecimal("5")
+      # The forecast is judged on whole weeks of windows. A comparison that is watched all the
+      # time looks decided by chance sooner or later.
+      WEEK = 2016
       # OKX taker fee: rate × contracts × price × (1 − price).
       FEE = BigDecimal("0.045")
       TICK = BigDecimal("0.01")
@@ -89,19 +92,46 @@ module ZeroXDA
         (hint.fetch("side") == outcome ? BigDecimal(hint.fetch("contracts")) : 0) - BigDecimal(fill.fetch("cost")) - BigDecimal(fill.fetch("fee"))
       end
 
-      # `bets` are settled hints that asked to buy, oldest first: { start, hint, fill, result }.
+      # `bets` are settled hints with something to buy, oldest first: { start, hint, later, result }.
       def account(bets)
-        filled = bets.select { |bet| bet["fill"]&.key?("price") }
+        filled = bets.select { |bet| bet["later"]&.key?("price") }
         spread = filled.sum do |bet|
-          price = bet["fill"]["price"].to_f
+          price = bet["later"]["price"].to_f
           bet["hint"]["contracts"].to_f**2 * price * (1 - price)
         end
         { "bets" => filled.size, "wins" => filled.count { |bet| bet["hint"]["side"] == bet["result"]["outcome"] },
-          "net_pnl" => text(net(filled)), "fees" => text(filled.sum(BigDecimal("0")) { |bet| BigDecimal(bet["fill"]["fee"]) }),
+          "net_pnl" => text(net(filled)), "fees" => text(filled.sum(BigDecimal("0")) { |bet| BigDecimal(bet["later"]["fee"]) }),
           # Two standard deviations of the same bets at fair prices.
           "luck" => (2 * Math.sqrt(spread)).round(2),
           # The price was gone after the reaction time, or nobody looked.
-          "unfilled" => bets.count { |bet| bet["fill"] && !bet["fill"].key?("price") }, "unobserved" => bets.count { |bet| bet["fill"].nil? } }
+          "unfilled" => bets.count { |bet| bet["later"] && !bet["later"].key?("price") }, "unobserved" => bets.count { |bet| bet["later"].nil? } }
+      end
+
+      # Does the model know more than the market? `windows` are [chance of the model, chance the
+      # market implied, 1 or 0], oldest first. The score is the mean squared error, so lower is better.
+      # Every window counts, also those without a bet, which answers sooner than money can.
+      def forecast(windows)
+        whole = windows.first(windows.size / WEEK * WEEK)
+        gap, error = difference(whole) unless whole.empty?
+        verdict = if gap.nil? then nil
+                  elsif gap + error < 0 then "model"
+                  elsif gap - error > 0 then "market"
+                  else "no difference"
+                  end
+        { "windows" => windows.size, "judged_every" => WEEK, "better" => verdict }.merge(windows.empty? ? {} : scores(windows))
+      end
+
+      def scores(windows)
+        model, market = [0, 1].map { |i| windows.sum { |window| (window[i] - window[2])**2 } / windows.size }
+        gap, error = difference(windows)
+        { "model" => model.round(4), "market" => market.round(4), "difference" => gap.round(4), "error" => error.round(4) }
+      end
+
+      # The mean gap between the two scores and two standard errors of it.
+      def difference(windows)
+        gaps = windows.map { |model, market, up| (model - up)**2 - (market - up)**2 }
+        mean = gaps.sum / gaps.size
+        [mean, 2 * Math.sqrt(gaps.sum { |gap| (gap - mean)**2 }) / gaps.size]
       end
 
       def net(bets)

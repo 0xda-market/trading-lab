@@ -64,6 +64,21 @@ class QuantHintsTest < Minitest::Test
     assert_equal(-d("0.928") - d(fill["fee"]), Hint.pnl(hint, fill, "down"))
   end
 
+  def test_the_forecast_is_compared_with_the_market_and_judged_on_whole_weeks
+    # The model says 0.8 and the market 0.7 while Up comes 8 times in 10.
+    week = Array.new(Hint::WEEK) { |i| [0.8, 0.7, i % 10 < 8 ? 1 : 0] }
+    early = Hint.forecast(week.drop(1))
+    assert_nil early["better"], "no verdict before a week is complete"
+    assert_equal [2015, 0.16, 0.17], [early["windows"], early["model"].round(3), early["market"].round(3)]
+    assert_in_delta(-0.01, early["difference"], 0.001)
+    assert_equal "model", Hint.forecast(week)["better"]
+    assert_equal "market", Hint.forecast(week.map { |model, market, up| [market, model, up] })["better"]
+    assert_equal "no difference", Hint.forecast(week.map { |model, _, up| [model, model, up] })["better"]
+    # The unfinished second week changes the scores but not the verdict.
+    assert_equal "model", Hint.forecast(week + Array.new(2000) { [0.0, 1.0, 1] })["better"]
+    assert_equal({ "windows" => 0, "judged_every" => 2016, "better" => nil }, Hint.forecast([]))
+  end
+
   # --- the public client ------------------------------------------------------------------------
 
   def client(answers)
@@ -122,7 +137,7 @@ class QuantHintsTest < Minitest::Test
     end
 
     def index(count, _now) = [BigDecimal("48010"), Array.new(count) { |i| BigDecimal(i.odd? ? "48010" : "48000") }]
-    def asks(_instrument, _now) = { "up" => [[BigDecimal(@up), BigDecimal("50")]], "down" => [] }
+    def asks(_instrument, _now) = { "up" => [[BigDecimal("0.95"), BigDecimal("9")], [BigDecimal(@up), BigDecimal("50")]], "down" => [[BigDecimal("0.96"), BigDecimal("9")]] }
 
     def result(finish)
       @calls << [:result, finish]
@@ -147,6 +162,7 @@ class QuantHintsTest < Minitest::Test
     @hints.tick
   end
 
+  def data(start, kind) = @store.with { |db| JSON.parse(db.exec_params("SELECT data FROM trading_lab.quant_hints WHERE start = $1 AND kind = $2", [T0 + start, kind]).getvalue(0, 0)) }
   def kinds = @store.with { |db| db.exec("SELECT start - #{T0} AS at, kind FROM trading_lab.quant_hints ORDER BY created_at").map { |r| [r["at"].to_i, r["kind"]] } }
 
   def test_a_window_is_hinted_filled_and_settled_once_and_in_order
@@ -156,6 +172,8 @@ class QuantHintsTest < Minitest::Test
     3.times { |i| at(181 + i) }
     hint = @hints.current(@time)
     assert_equal ["bet", "up", "2026-12-29T17:25:00Z"], hint.values_at("status", "side", "ends_at")
+    assert_equal ["0.5", "48010.0"], hint.values_at("price", "index"), "the price is the contract's, the index is BTC's"
+    refute hint.key?("closes") || hint.key?("asks"), "the evidence stays in the store"
     at(200)
     assert_equal [[0, "hint"]], kinds
     @market.up = "0.55"
@@ -165,17 +183,22 @@ class QuantHintsTest < Minitest::Test
     assert_nil @hints.current(Time.at(T0 + 300))
     @market.outcome = nil
     at(306)
-    assert_equal [[0, "hint"], [0, "fill"]], kinds
+    assert_equal [[0, "hint"], [0, "later"]], kinds
     @market.outcome = "up"
     at(312)
     at(320)
-    assert_equal [[0, "hint"], [0, "fill"], [0, "result"]], kinds
+    assert_equal [[0, "hint"], [0, "later"], [0, "result"]], kinds
+    evidence = data(0, "hint")
+    assert_equal [61, [%w[0.5 50.0], %w[0.95 9.0]]], [evidence["closes"].size, evidence.dig("asks", "up")]
+    assert_equal "0.55", data(0, "later").dig("asks", "up", 0, 0)
 
     summary = @hints.summary(@time)
     assert_equal [1, 1, 0], summary["account"].values_at("bets", "wins", "unfilled")
     contracts = BigDecimal(hint["contracts"])
     assert_equal contracts - contracts * d("0.55") - (contracts * Hint.fee(d("0.55"))).round(5), d(summary.dig("account", "net_pnl"))
     assert_equal ["0.55", "up"], summary["recent"].first.values_at("paid", "outcome")
+    # The middle of 0.50 and 1 - 0.96 against an outcome of 1.
+    assert_equal [1, (0.73**2).round(4)], summary["forecast"].values_at("windows", "market")
     assert_equal({ "first" => "2026-12-29T17:20:00Z", "hinted" => 1, "due" => 1 }, summary["windows"])
     assert_raises(Lab::ResearchStore::Unavailable) { @store.with { |db| db.exec("DELETE FROM trading_lab.quant_hints") } }
     assert_empty @errors.string
@@ -197,6 +220,34 @@ class QuantHintsTest < Minitest::Test
     @hints = runner
     at(1000)
     assert_equal [0, 1, 1], @hints.summary(@time)["account"].values_at("bets", "unfilled", "unobserved")
+  end
+
+  def test_a_window_without_a_bet_is_recorded_too
+    setup_runner
+    @market.up = "0.94"
+    at(181)
+    @market.up = "0.5"
+    at(202)
+    at(310)
+    assert_equal [[0, "hint"], [0, "later"], [0, "result"]], kinds
+    assert_equal ["skip", nil, nil], [@hints.current(Time.at(T0 + 182))["status"], data(0, "later")["price"], data(0, "result")["pnl"]]
+    summary = @hints.summary(@time)
+    assert_equal [0, 0, 1], [summary.dig("account", "bets"), summary.dig("account_without_limit", "bets"), summary.dig("forecast", "windows")]
+  end
+
+  def test_two_services_during_a_release_keep_one_hint
+    setup_runner
+    at(181)
+    second = runner
+    @market.up = "0.4"
+    @time = Time.at(T0 + 182)
+    second.tick
+    assert_equal "0.5", data(0, "hint")["price"]
+    @time = Time.at(T0 + 203)
+    second.tick
+    assert_equal [[0, "hint"]], kinds, "the other service's hint is not looked at"
+    at(203)
+    assert_equal "0.4", data(0, "later")["price"]
   end
 
   def test_a_late_or_failed_window_leaves_no_hint
@@ -225,6 +276,10 @@ class QuantHintsTest < Minitest::Test
     assert_operator d(summary.dig("today", "net_pnl")), :<=, -Hint::DAILY_LOSS
     at(8 * 300 + 181)
     assert_equal "paused", @hints.current(@time)["status"]
+    at(8 * 300 + 202)
+    at(8 * 300 + 310)
+    summary = @hints.summary(@time)
+    assert_equal [8, 9], %w[account account_without_limit].map { |name| summary.dig(name, "bets") }
     at(86_400 + 181)
     assert_equal "bet", @hints.current(@time)["status"]
   end
