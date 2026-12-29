@@ -9,4 +9,6 @@ store = ZeroXDA::TradingLab::ResearchStore.from_env
 store&.migrate!
 # Scores the BTC paper windows of the capture mounted beside the service, if any.
 quant = store && ZeroXDA::TradingLab::QuantScores.new(store).start
-run ZeroXDA::TradingLab::HTTPApp.new(store: store, quant: quant)
+# Makes paper hints for OKX's five-minute BTC contracts from public data. It never orders anything.
+hints = store && ZeroXDA::TradingLab::QuantHints.new(store).start
+run ZeroXDA::TradingLab::HTTPApp.new(store: store, quant: quant, hints: hints)

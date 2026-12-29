@@ -61,6 +61,7 @@ jobs:
           bundle exec ruby -Itest test/quant_capture_test.rb
           bundle exec ruby -Itest test/quant_report_test.rb
           bundle exec ruby -Itest test/quant_board_test.rb
+          bundle exec ruby -Itest test/quant_hints_test.rb
           bundle exec ruby -Itest test/telegram_signals_test.rb
           bundle exec ruby -Itest test/lead_watch_test.rb
           bundle exec ruby -Itest test/lead_watch_notifications_test.rb
