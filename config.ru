@@ -7,4 +7,6 @@ require_relative "lib/zero_x_da/trading_lab/http_app"
 # serialized by an advisory lock, and a database that cannot be reached stops the boot.
 store = ZeroXDA::TradingLab::ResearchStore.from_env
 store&.migrate!
-run ZeroXDA::TradingLab::HTTPApp.new(store: store)
+# Scores the BTC paper windows of the capture mounted beside the service, if any.
+quant = store && ZeroXDA::TradingLab::QuantScores.new(store).start
+run ZeroXDA::TradingLab::HTTPApp.new(store: store, quant: quant)

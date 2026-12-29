@@ -22,6 +22,8 @@ require_relative "okx_market_context"
 require_relative "okx_quotes"
 require_relative "lead_screen_store"
 require_relative "paper_bank"
+require_relative "quant_board"
+require_relative "quant_scores"
 require_relative "deploy_environment"
 
 module ZeroXDA
@@ -47,6 +49,7 @@ module ZeroXDA
       WATCH_POSITIONS_PATH = "/v1/watch/leaders/positions"
       SCREEN_PATH = "/v1/screen/leaders"
       BANK_PATH = "/v1/paper/bank"
+      QUANT_PATH = "/v1/paper/quant"
       POSITION_WATCHES_PATH = "/v1/watch/position-subscriptions"
       POSITION_WATCH_PATH = %r{\A/v1/watch/position-subscriptions/([0-9A-Za-z]{16}|[0-9]{18})/([0-9]{1,24})\z}
       SUBSCRIPTION_REPLAY_PATH = "/v1/watch/subscription-replay"
@@ -77,7 +80,8 @@ module ZeroXDA
                      positions_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), quotes: CopyQuotes.new,
                      copies_cache: LeaderboardCache.new(ttl_seconds: 300, max_entries: 32), store: ResearchStore.from_env,
                      environment: DeployEnvironment.from_env, copy_jobs: CopyReplayJobs.new, market_quotes: OkxQuotes.new,
-                     market_context: OkxMarketContext.new, replay_errors: ReplayErrors.from_env, clock: -> { Time.now.utc })
+                     market_context: OkxMarketContext.new, replay_errors: ReplayErrors.from_env, clock: -> { Time.now.utc },
+                     quant: nil)
         raise ArgumentError, "TRADING_LAB_SERVICE_TOKEN is required" if token.to_s.empty?
         @token = token.to_s
         @clock = clock
@@ -96,6 +100,9 @@ module ZeroXDA
         @store = store
         @copy_jobs = copy_jobs
         @replay_errors = replay_errors
+        @quant = quant
+        # Every request reads all scored windows, and a new one appears every five minutes.
+        @quant_cache = LeaderboardCache.new(ttl_seconds: 15, max_entries: 1)
       end
 
       def call(env)
@@ -116,7 +123,7 @@ module ZeroXDA
         decision_id = route.first == "PUT" && WATCH_DECISION_PATH.match(route.last)&.captures&.first
         known = [["POST", SUBSCRIPTION_REPLAY_PATH], ["GET", POSITION_WATCHES_PATH], ["POST", COPY_JOBS_PATH], ["POST", REPLAY_PATH], ["GET", LEADERS_PATH], ["POST", COPY_PATH], ["GET", RUNS_PATH],
                  ["GET", MARKET_SESSIONS_PATH], ["GET", MARKET_QUOTE_PATH], ["GET", MARKET_CONTEXT_PATH], ["GET", SIGNAL_RATINGS_PATH], ["GET", SIGNAL_MESSAGES_PATH],
-                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
+                 ["GET", WATCH_EVENTS_PATH], ["GET", WATCH_LAG_PATH], ["GET", WATCH_STATUS_PATH], ["GET", WATCH_POSITIONS_PATH], ["GET", SCREEN_PATH], ["GET", BANK_PATH], ["GET", QUANT_PATH], ["GET", WATCH_SUBSCRIPTIONS_PATH],
                  ["GET", RECOMMENDATION_HIDES_PATH], ["GET", WATCH_NOTIFICATIONS_PATH], ["POST", WATCH_ACKS_PATH], ["POST", PRISM_ACKS_PATH],
                  ["GET", PRISM_TARGETS_PATH], ["GET", PRISM_NOTIFICATIONS_PATH], ["GET", WATCH_JOURNAL_PATH], ["GET", PAPER_ACTIVITY_PATH], ["GET", FOLLOW_BUDGET_PATH], ["PUT", FOLLOW_BUDGET_PATH]].include?(route)
         return reply(404, error: "not_found") unless known || focus || cancelled || opening_id || position_watch || run_id || job_id || subscription || summary_code || scorecard_code || trades_code || activity_code || decision_id || hidden_code
@@ -189,6 +196,7 @@ module ZeroXDA
         return market_context(env["QUERY_STRING"].to_s) if route.last == MARKET_CONTEXT_PATH
         return screening(env["QUERY_STRING"].to_s) if route.last == SCREEN_PATH
         return paper_bank(env["QUERY_STRING"].to_s) if route.last == BANK_PATH
+        return quant_board if route.last == QUANT_PATH
         return signals(route.last, env["QUERY_STRING"].to_s) if [SIGNAL_RATINGS_PATH, SIGNAL_MESSAGES_PATH].include?(route.last)
         return watch(route.last, env["QUERY_STRING"].to_s) if [WATCH_EVENTS_PATH, WATCH_LAG_PATH, WATCH_STATUS_PATH, WATCH_POSITIONS_PATH].include?(route.last)
         return watch_recommendation_hides(env, hidden_code) if hidden_code || route.last == RECOMMENDATION_HIDES_PATH
@@ -349,6 +357,16 @@ module ZeroXDA
         raise ResearchStore::Unavailable, "no store" unless @store
         run = @store.run(id)
         run ? reply(200, status: "ok", data: run) : reply(404, error: "not_found")
+      end
+
+      # The BTC five-minute paper experiment. Read-only, and nothing was ever ordered.
+      def quant_board
+        raise ResearchStore::Unavailable, "no store" unless @quant
+        data = @quant_cache.fetch("board") do
+          complete = @quant.complete?
+          QuantBoard.call(@quant.windows, now: @clock.call, complete: complete)
+        end
+        reply(200, status: "ok", data: data)
       end
 
       # Coverage of the collected quotes: each session is one live connection, newest first.

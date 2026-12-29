@@ -26,7 +26,7 @@ module ZeroXDA
             rows << JSON.parse(File.read(row))
             next
           elsif File.file?(rejected)
-            reasons[File.read(rejected).strip.delete_prefix("collect-quant: ").gsub(/\d+/, "N")] += 1
+            reasons[reason(File.read(rejected))] += 1
           else
             unfinished += 1
           end
@@ -38,6 +38,10 @@ module ZeroXDA
                                   "rejected_reasons" => reasons } }
         end
         report(rows, reasons, unfinished, lost)
+      end
+
+      def reason(text)
+        text.strip.delete_prefix("collect-quant: ").gsub(/\d+/, "N")
       end
 
       def report(rows, reasons, unfinished, lost)
@@ -60,10 +64,14 @@ module ZeroXDA
       # At a fair price a share wins as often as it costs. Two standard deviations of such trades
       # are the reach of luck. The observed results would understate it: a run of cheap wins
       # at 95 cents shows almost no spread until the first loss.
+      def luck(prices)
+        2 * QuantReplay::SIZE * Math.sqrt(prices.sum { |price| price * (1 - price) })
+      end
+
       def result(summary, trades)
         net = trades.sum(&:last)
         range = if trades.size >= MIN_TRADES
-                  spread = 2 * QuantReplay::SIZE * Math.sqrt(trades.sum { |price, _| price * (1 - price) })
+                  spread = luck(trades.map(&:first))
                   [(net - spread).round(2), (net + spread).round(2)]
                 end
         verdict = if range.nil? then "too few trades"
