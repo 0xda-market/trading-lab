@@ -41,31 +41,35 @@ history of its books, so another rule can only be judged on what is stored here.
   hints whose price was gone, `unobserved` those nobody looked at, for example
   during a restart. Neither is a bet.
 - `account_without_limit`: the same with the paused bets. The daily limit protects a
-  person, but it hides evidence: a simulation without any edge at the prices of the
-  check below stopped on 86% of the days, after a median of 15 bets.
+  person, but it also hides evidence.
 - `windows`: `hinted` of `due` windows. `today`: the UTC day. `recent`: the last 20 bets.
 
-**No real money should follow these hints** before `account_without_limit` has a
-`net_pnl` above its `luck`. Look at whole weeks only: a result that is watched all the
-time leaves the reach of luck by chance.
+**No real money should follow these hints.** The check below found no edge.
 
-At the rate of the check below, a week has about 900 bets and a luck of about ±170 USDT,
-or 19% of the stake per bet.
-The model claims far more than that for itself (56% for its median bet), so a week can
-show whether a good part of the claim is true. An edge of 5% would take three months.
+## What a check on past trades found
 
-## What is known before the first hint
+On 2026-12-29 the model was compared with every trade of the last 42 hours in OKX's six
+Up/Down series of five and fifteen minutes (BTC, ETH and SOL), 1,512 windows. It knew
+only prices from at least one second before each trade. The ranges are two standard errors.
 
-A check on 1,094 past windows (2026-12-25 to 2026-12-29) found the chances
-reasonably calibrated, with a mean squared error of 0.146. On the 407 windows with a
-trade in the 30 seconds before the hint, the error was 0.142 for the model and 0.147
-for that last trade. The difference is within its uncertainty (±0.007), so **no edge over the market is
-shown**. Simulated purchases at later trades ended within luck at every threshold tried.
-The volatility of an hour was picked among four variants on the same data.
+- Where it promised a buyer 5 to 10 cents per contract after the fee, the buyer got
+  -0.1 ± 2.7 cents (652 windows). Where it promised 10 to 20, the buyer got 1.8 ± 4.2.
+- Buying the first such offer of each window for 1 USDT gave 641 bets and -53 USDT, with
+  a luck of ±87. Bought 20 seconds later it gave 379 bets and -6 USDT, with ±108.
+- `kalman_twap`, the main model of the BTC paper experiment, moved to OKX's rule, promised
+  8.7 cents on the five-minute BTC contracts and gave 0.2 ± 3.2 (432 windows).
+- Standing in the book and selling to buyers who overpaid against the model lost too.
 
-The market is thin: in windows with any trade, a median of about 5 USDT changed hands
-between 10 and 40 seconds after the moment of a hint. The fee rate of 0.045 is from
-OKX's notice of May 2026; a settlement fee, if any, is not included.
+The model itself is calibrated: of the windows it gave 0.29, 0.28 ended Up. The price
+simply knows the same and knows it sooner. With a price up to one second newer than the
+trade, the promised 8.2 cents became 4.0 ± 3.5, which nobody can act on by hand.
+
+In the first ten live windows the rule found no bet. In the four that were undecided (a
+chance between 10% and 90%), buying and selling were 33 to 34 cents apart at the moment of
+the hint. Past trades do not show this.
+
+The fee rate of 0.045 is from OKX's notice of May 2026; a settlement fee, if any, is not
+included.
 
 OKX's demo trading is no rehearsal for these contracts. It lists them, but on
 2026-12-29 its book was empty and none of the last 36 windows had a trade, while every
