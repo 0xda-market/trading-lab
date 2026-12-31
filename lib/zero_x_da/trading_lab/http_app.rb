@@ -362,10 +362,13 @@ module ZeroXDA
       # The BTC five-minute paper experiment. Read-only, and nothing was ever ordered.
       def quant_board
         raise ResearchStore::Unavailable, "no store" unless @quant
-        data = @quant_cache.fetch("board") do
-          complete = @quant.complete?
-          QuantBoard.call(@quant.windows, now: @clock.call, complete: complete)
+        token = @quant.scan_token
+        data = @quant_cache.fetch(token || :pending) do
+          QuantBoard.call(@quant.windows, now: @clock.call, complete: !token.nil?)
         end
+        # A scan may have started, failed or expired while reading the rows or cache.
+        fresh = !token.nil? && token.equal?(@quant.scan_token)
+        data = data.merge("complete" => fresh && data["complete"], "scan_fresh" => fresh)
         reply(200, status: "ok", data: data)
       end
 

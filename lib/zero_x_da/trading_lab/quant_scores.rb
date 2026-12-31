@@ -20,10 +20,11 @@ module ZeroXDA
       MAX_REASON = 200
       TABLE = "#{ResearchStore::SCHEMA}.quant_windows"
 
-      def initialize(store, root: DIRECTORY, wait: ->(s) { sleep(s) }, logger: $stderr)
+      def initialize(store, root: DIRECTORY, wait: ->(s) { sleep(s) }, logger: $stderr, monotonic: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
         @store, @root, @wait, @logger = store, root, wait, logger
         @refused = {}
-        @complete = false
+        @monotonic = monotonic
+        @scan = nil
       end
 
       def start
@@ -39,12 +40,20 @@ module ZeroXDA
 
       # False until everything the capture had finished is scored. A gap means nothing before that.
       def complete?
-        @complete
+        !scan_token.nil?
+      end
+
+      # A scan only covers files present at its start. Allow two missed polling intervals.
+      def scan_token
+        snapshot = @scan
+        snapshot if snapshot && @monotonic.call - snapshot.first < 3 * INTERVAL
       end
 
       def tick
+        @scan = nil
+        started = @monotonic.call
         scan
-        @complete = true
+        @scan = [started, Object.new].freeze
       rescue StandardError => error
         log("scan", error.class.name)
       end

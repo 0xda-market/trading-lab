@@ -146,11 +146,34 @@ class QuantBoardTest < Minitest::Test
     assert_includes errors.string, "Unavailable"
   end
 
+  def test_scan_expires_and_a_failure_invalidates_a_previous_success
+    now = 0
+    scores = Lab::QuantScores.new(nil, monotonic: -> { now }, logger: StringIO.new)
+    fail_scan = false
+    during = []
+    scores.define_singleton_method(:scan) do
+      during << complete?
+      raise Lab::ResearchStore::Unavailable if fail_scan
+    end
+    scores.tick
+    assert scores.complete?
+    fail_scan = true
+    scores.tick
+    refute scores.complete?
+    fail_scan = false
+    scores.tick
+    assert scores.complete?
+    assert_equal [false, false, false], during
+    now += 3 * Lab::QuantScores::INTERVAL
+    refute scores.complete?
+  end
+
   def test_the_route_needs_the_token_and_a_scorer
     quant = Object.new
     windows = [window(0, price: "0.6")]
     quant.define_singleton_method(:windows) { windows }
-    quant.define_singleton_method(:complete?) { true }
+    scan = Object.new
+    quant.define_singleton_method(:scan_token) { scan }
     app = Lab::HTTPApp.new(token: "test-secret", store: nil, quant: quant, clock: -> { Time.at(T0 + 660).utc })
     call = lambda do |target, token|
       status, _, body = target.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v1/paper/quant", "QUERY_STRING" => "", "HTTP_AUTHORIZATION" => "Bearer #{token}")
@@ -158,6 +181,15 @@ class QuantBoardTest < Minitest::Test
     end
     status, body = call.call(app, "test-secret")
     assert_equal [200, "2.0", true], [status, body.dig("data", "models", "kalman_twap", "net_pnl"), body.dig("data", "complete")]
+    assert body.dig("data", "scan_fresh")
+    scan = nil
+    pending = call.call(app, "test-secret").last.fetch("data")
+    assert_equal [false, false], pending.values_at("complete", "scan_fresh")
+    scan = Object.new
+    assert call.call(app, "test-secret").last.dig("data", "scan_fresh")
+    scan = Object.new
+    quant.define_singleton_method(:windows) { scan = nil; windows }
+    refute call.call(app, "test-secret").last.dig("data", "complete")
     assert_equal 401, call.call(app, "wrong").first
     assert_equal [503, "store_unavailable"], call.call(Lab::HTTPApp.new(token: "test-secret", store: nil), "test-secret").then { |code, reply| [code, reply["error"]] }
   end
