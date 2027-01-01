@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 
 require "bigdecimal"
@@ -23,11 +23,12 @@ module ZeroXDA
       ZERO = BigDecimal("0")
 
       # Without a cutoff every window belongs to one phase, `all`, with one account per model.
-      def self.call(rows, holdout_at: nil)
-        new.run(rows, holdout_at)
+      def self.call(rows, holdout_at: nil, limited: nil)
+        new.run(rows, holdout_at, limited)
       end
 
-      def run(rows, cutoff)
+      def run(rows, cutoff, limited = nil)
+        check(!limited || cutoff.nil?, "limited accounts require a single phase")
         check(cutoff.nil? || (cutoff.is_a?(Integer) && cutoff.positive? && (cutoff % 300).zero?), "cutoff must be a positive multiple of 300")
         previous = settled = 0
         source = nil
@@ -76,6 +77,10 @@ module ZeroXDA
           early = row.fetch("decision")
           asks = early.nil? ? nil : book(early, time * 1000, decision, "decision")
           intents = asks ? probs.transform_values { |p| choose(p, asks, fee) } : {}
+          # Admit each independent account before reading the execution book or outcome.
+          admitted = limited&.to_h do |name, account|
+            [name, account.admit(start, intents[name], fee)]
+          end
           # A later snapshot may reject a limit order. It cannot change its side or limit.
           later = row.fetch("execution")
           fills = later.nil? ? nil : book(later, decision + 500, decision + 1_500, "execution")
@@ -90,12 +95,13 @@ module ZeroXDA
           settled = timestamp(row.fetch("resolved_ms"))
           check(settled >= previous * 1000, "resolved before the window closed")
           details = probs.to_h do |name, p|
+            limited.fetch(name).record(p, admitted[name], fills, outcome, fee) if limited
             trade = accounts.fetch(name).record(p, intents[name], fills, outcome, fee)
             trade = trade.merge("status" => "missing_decision") unless asks
             accounts.fetch(name).tally(trade["status"])
             [name, trade.merge("p_up" => p)]
           end
-          results << { "start" => start, "phase" => phase, "outcome" => outcome,
+          results << { "start" => start, "phase" => phase, "outcome" => outcome, "market_up" => asks && market(asks),
                        "decision_ms" => decision, "execution_ms" => later&.fetch("ms"),
                        "resolved_ms" => row["resolved_ms"], "models" => details }
         rescue KeyError, ArgumentError, TypeError, NoMethodError => e
@@ -196,6 +202,12 @@ module ZeroXDA
           wins += 1 if right >= 60
         end
         wins.fdiv(PATHS)
+      end
+
+      # The market's own chance of "up": halfway between buying up and the price that buying down implies.
+      def market(asks)
+        return unless asks.size == 2
+        ((asks["up"].first + 1 - asks["down"].first) / 2).to_f
       end
 
       def choose(p, asks, rate)

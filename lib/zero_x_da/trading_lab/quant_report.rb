@@ -1,9 +1,10 @@
 # frozen_string_literal: true
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 
 require "json"
 require "time"
+require_relative "quant_check"
 require_relative "quant_replay"
 
 module ZeroXDA
@@ -45,7 +46,8 @@ module ZeroXDA
       end
 
       def report(rows, reasons, unfinished, lost)
-        replay = QuantReplay.call(rows)
+        limited = QuantReplay::MODELS.to_h { |name| [name, QuantCheck::LimitedAccount.new] }
+        replay = QuantReplay.call(rows, limited: limited)
         first, last = rows.values_at(0, -1).map { |row| row["start"] }
         { "windows" => { "first" => Time.at(first).utc.iso8601, "last" => Time.at(last).utc.iso8601,
                          "recorded" => rows.size, "rejected" => reasons.values.sum, "unfinished" => unfinished,
@@ -54,10 +56,12 @@ module ZeroXDA
                          "rejected_reasons" => reasons },
           "source" => replay["source"], "proxy_mismatches" => replay["proxy_mismatches"],
           "start_balance" => QuantReplay::INITIAL.to_s("F"), "trade_limit" => QuantReplay::LIMIT.to_s("F"),
+          "limits" => { "day" => QuantCheck::DAY_LOSS.to_s("F"), "peak" => QuantCheck::PEAK_LOSS.to_s("F") },
+          "bets_columns" => QuantCheck::BETS,
           "models" => replay.dig("summary", "all").to_h do |name, summary|
             filled = replay["windows"].map { |window| window.dig("models", name) }.select { |trade| trade["pnl"] }
             trades = filled.map { |trade| trade.values_at("price", "pnl").map(&:to_f) }
-            [name, result(summary, trades)]
+            [name, result(summary, trades).merge(QuantCheck.call(replay["windows"], name), "limited" => limited.fetch(name).summary)]
           end }
       end
 
