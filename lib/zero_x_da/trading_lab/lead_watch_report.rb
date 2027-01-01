@@ -43,7 +43,7 @@ module ZeroXDA
             "traders" => traders(db, now),
             "subscriptions" => subscriptions(db)
           }
-        end.merge("copies" => LeadCopyResult.call(LeadWatchStore.new(@store).copies, since: now - (hours * 3600)))
+        end.merge("copies" => LeadCopyResult.call(LeadWatchStore.new(@store).copies, now: now, since: now - (hours * 3600)))
       end
 
       private

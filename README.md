@@ -615,14 +615,16 @@ delay leaves of it and `after_fees` what the follower keeps.
 - **Left out.** `not_copyable` counts openings a follower could not have entered, all known at the opening: hidden or
   without a quote, seen late, without a side.
 - **Ends.** Every other opening has to end, because closed trades alone flatter a trader who keeps his losers open.
-  `quoted` copies left at the bid or ask the lab kept at a confirmed close. `marked` ones are still open, were never
-  confirmed closed or have no usable exit quote, and are valued at the trader's last mark. A mark is an indication, not
-  an offer, so `quoted` has its own result. `unknown_end` counts copies with neither.
-- **Reach.** Traders move together when the market does, so one UTC day of openings counts as one observation. `reach`
-  adds two standard errors by trader and two by day. Positions held for days still tie neighbouring days together.
-- **Verdict.** It needs 20 trades, 10 days, five traders' worth of trades and an end for 95% of the copies (`of`), and
-  the missing ones must not be able to turn the sign. `indicative gain` and `indicative loss` are signs to test
-  further, not proof. Inside the reach it is `within luck`.
+  `quoted` copies left at the bid or ask the lab kept when it saw the position gone, however late, because a follower
+  who acts on the lab's news had no other price. `marked` ones are still open and valued at a mark at most 10 minutes
+  old: a valuation, not an exit. `unknown` copies have neither: open but out of the lab's sight, or gone without a quote.
+- **Reach.** Traders move together when the market does, for as long as they hold. So the record is cut into periods of
+  `period_days`, longer than nine holdings in ten, and one period of openings counts as one observation. `reach` adds two
+  standard errors by trader and two by period. The longest holdings still tie neighbouring periods together.
+- **Verdict.** It covers quoted and marked copies `together` and needs 20 trades, 10 periods and five traders' worth of
+  trades. `indicative gain` and `indicative loss` are signs to test further, not proof. With unknown copies the sign is
+  `conditional`, and `undone_if_unknown_average` is the average return that would bring it back to the edge of luck.
+  Nothing is assumed about what they really returned. Inside the reach it is `within luck`.
 
 `window` holds the positions opened in the last N hours, so it rarely has the days for a verdict; `all` is the whole
 record. Funding is not counted, and the traders are those people chose to follow, not a random sample.
