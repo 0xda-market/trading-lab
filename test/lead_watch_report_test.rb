@@ -24,7 +24,9 @@ class LeadWatchReportTest < Minitest::Test
     @store = Lab::ResearchStore.new(URL)
     @store.with { |db| db.exec("DROP SCHEMA IF EXISTS trading_lab CASCADE") }
     @store.migrate!
-    @notes = Lab::LeadWatchNotifications.new(@store, clock: -> { T0 + 300 })
+    okx = Object.new
+    okx.define_singleton_method(:current_positions) { |_code| { "positions" => [], "complete" => true } }
+    @notes = Lab::LeadWatchNotifications.new(@store, okx: okx, clock: -> { T0 + 300 })
     @watch = Lab::LeadWatchStore.new(@store)
     @misses = {}
     yield
