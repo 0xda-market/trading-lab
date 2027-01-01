@@ -10,6 +10,7 @@ require_relative "lead_watch_store"
 require_relative "lead_copy_result"
 require_relative "lead_copy_leverage"
 require_relative "lead_copy_late_ends"
+require_relative "levered_paper_bank"
 
 module ZeroXDA
   module TradingLab
@@ -24,6 +25,7 @@ module ZeroXDA
       MIN_HOURS = 1
       MAX_HOURS = 168
       MAX_OPENINGS = 20_000
+      LEVERED_BANK = "screened-3x"
 
       def initialize(store, history: nil, leaders: nil, clock: -> { Time.now.utc })
         @store = store
@@ -52,7 +54,11 @@ module ZeroXDA
         rows = LeadWatchStore.new(@store).copies
         rows, report["late_ends"] = LeadCopyLateEnds.new(okx: @leaders, history: @history).call(rows, now: now) if @leaders && @history
         report["copies"] = LeadCopyResult.call(rows, now: now, since: now - (hours * 3600))
-        report["leverage"] = LeadCopyLeverage.new(@history).call(rows, now: now) if @history
+        return report unless @history
+
+        report["leverage"] = LeadCopyLeverage.new(@history).call(rows, now: now)
+        bank, openings = PaperBankStore.new(@store).openings(LEVERED_BANK)
+        report["paper_bank_3x"] = LeveredPaperBank.new(@history).call(bank, rows.select { |row| openings.include?(row.values_at("unique_code", "sub_position_id")) }, now: now)
         report
       end
 

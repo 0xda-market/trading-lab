@@ -210,10 +210,19 @@ module ZeroXDA
       # The bank named `name` computed now, or nil when there is no such bank.
       def bank(name = "screened")
         @store.with do |db|
-          bank = db.exec_params("SELECT * FROM #{S}.paper_banks WHERE name = $1", [name]).first
+          # A levered bank needs OKX's history; see LeveredPaperBank.
+          bank = db.exec_params("SELECT * FROM #{S}.paper_banks WHERE name = $1 AND leverage = 1", [name]).first
           next nil unless bank
           trades = db.exec_params(TRADES_SQL, [bank.fetch("started_at"), bank.fetch("chosen")]).map { |row| trade(row) }
           named(db, PaperBank.call(bank, trades))
+        end
+      end
+
+      # The rules of a bank and the [trader, position] of every opening it may copy, or nil without it.
+      def openings(name)
+        @store.with do |db|
+          bank = db.exec_params("SELECT * FROM #{S}.paper_banks WHERE name = $1", [name]).first
+          bank && [bank, db.exec_params(TRADES_SQL, [bank.fetch("started_at"), bank.fetch("chosen")]).map { |row| row.values_at("unique_code", "sub_position_id") }.to_set]
         end
       end
 

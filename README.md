@@ -470,6 +470,11 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab screen-
 - The answer: `equity`, `cash`, `return`, `realized_pnl`, `unrealized_pnl` (open copies at the trader's latest mark), wins and losses, `max_drawdown_realized`, open copies, the last 20 closes and the result per trader.
 - Nothing about the bank is stored but its rules: its state is computed from the watcher's events and quotes each time, so it cannot drift from the evidence.
 
+**Levered paper bank.** `paper_bank_3x` in the watcher report (not served over HTTP yet) is the bank `screened-3x` (migration 025): 1000 USDT that copies the same chosen traders from its start, as the strategy the `leverage` section measures would with a limited bank.
+- Each opening gets 2% of equity as isolated margin at 3x, one position per coin. Traders above 20x are not copied. Entries, exits, liquidation and funding are those of `copies` and `leverage`, so a position leaves when the watcher sees it gone. When only a minute it was held in part could have liquidated it, the stake counts as lost.
+- It brakes by itself on the fall of its equity from the peak, open copies at OKX's hourly mark: stakes are halved from 7% and quartered from 12%; from 18% nothing opens for a week; from 25% it stops for good. `without_brakes` is the same bank without them, to show what they cost or save.
+- Its rules are fixed until it has a verdict's worth of record. Changing one means another bank with its own start. Only the rules are stored, so a contract OKX stops serving drops out of the replay and is counted as `no_history`.
+
 **BTC paper experiment.** `GET /v1/paper/quant` (bearer token) answers what the four models of `quant-replay` would have won or lost on the five-minute BTC windows that `capture-quant` recorded. It is paper only.
 - The service scores each finished window of `/var/lib/quant` once, in the background, and stores the result (migration 024). It only reads that directory, so the capture's volume can be mounted read-only. A window that was scored is not scored again after a release changes a model.
 - Everything counts from the first recorded window. `models` holds the running account of each model; `luck` is the reach of luck, two standard deviations at the prices paid. `main` was chosen before the first window was recorded.

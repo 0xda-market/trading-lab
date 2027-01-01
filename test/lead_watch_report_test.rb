@@ -110,6 +110,8 @@ class LeadWatchReportTest < Minitest::Test
       { load: nil, hours: calm, minutes: calm, funding: {}, maintenance: BigDecimal("0.005") }.each { |name, value| history.define_singleton_method(name) { |*| value } }
       report = Lab::LeadWatchReport.new(@store, history: history, clock: -> { T0 + 300 }).call(hours: 1)
       assert_equal [1, 20.0], report["leverage"].values_at("trades", "trader_leverage_median")
+      # The levered bank starts when the lab is migrated, after these openings.
+      assert_equal [0, 1000.0], report["paper_bank_3x"].values_at("openings", "equity")
     end
   end
 
