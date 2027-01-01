@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 
 require "bigdecimal"
@@ -26,9 +26,9 @@ module ZeroXDA
       def call(windows, name)
         filled = windows.filter_map do |window|
           trade = window.dig("models", name)
-          trade.merge(window.slice("start", "outcome")) if trade["status"] == "paper_fill"
+          trade.merge(window.slice("market_up", "outcome")) if trade["status"] == "paper_fill"
         end
-        { "forecast" => forecast(windows, name), "bets" => bets(filled), "limited" => limited(filled) }
+        { "forecast" => forecast(windows, name), "bets" => bets(filled) }
       end
 
       # Squared error of the model's chance less that of the market's chance, over the same
@@ -52,39 +52,49 @@ module ZeroXDA
       def bets(filled)
         BANDS.transform_values do |band|
           inside = filled.select { |trade| band.cover?(trade["price"].to_f) }
+          # A partial sum would compare different samples with the same win count.
+          market = if inside.all? { |trade| trade["market_up"] }
+                     inside.sum(0.0) { |trade| trade["side"] == "up" ? trade["market_up"] : 1 - trade["market_up"] }.round(1)
+                   end
           [inside.size, inside.count { |trade| trade["side"] == trade["outcome"] },
            inside.sum(0.0) { |trade| trade["side"] == "up" ? trade["p_up"] : 1 - trade["p_up"] }.round(1),
-           inside.sum(0.0) { |trade| trade["price"].to_f }.round(1)]
+           market]
         end
       end
 
-      # The same bets under the limits. A bet that could break a limit by losing is not made: it
-      # ends the day, or the whole game. So no loss ever goes past a limit.
-      def limited(filled)
-        net = peak = fall = BigDecimal("0")
-        days = Hash.new(BigDecimal("0"))
-        closed = {}
-        made = 0
-        stopped = nil
-        filled.each do |trade|
-          day = trade["start"] / 86_400
-          next if closed[day]
-          price, fee, pnl = trade.values_at("price", "fee", "pnl").map { |value| BigDecimal(value) }
-          cost = price * QuantReplay::SIZE + fee
-          if peak - net + cost > PEAK_LOSS
-            stopped = Time.at(trade["start"]).utc.iso8601
-            break
-          elsif cost - days[day] > DAY_LOSS
-            closed[day] = true
-            next
-          end
-          made += 1
-          net += pnl
-          days[day] += pnl
-          peak = [peak, net].max
-          fall = [fall, peak - net].max
+      # Reuse the baseline fill rules, with separate cash, high water mark and daily budget.
+      class LimitedAccount < QuantReplay::Account
+        def initialize
+          super
+          @days_ended = 0
         end
-        { "fills" => made, "net_pnl" => net.to_s("F"), "max_drawdown" => fall.to_s("F"), "days_ended" => closed.size, "stopped_at" => stopped }
+
+        def admit(start, intent, rate)
+          return if @stopped_at || !intent
+          day = start / 86_400
+          if day != @day
+            @day = day
+            @opening = @cash
+            @closed = false
+          end
+          return if @closed
+
+          limit = intent.fetch(1)
+          cost = limit * QuantReplay::SIZE + self.class.fee(limit, rate)
+          if @peak - @cash + cost > PEAK_LOSS
+            @stopped_at = Time.at(start).utc.iso8601
+          elsif @opening - @cash + cost > DAY_LOSS
+            @closed = true
+            @days_ended += 1
+          else
+            return intent
+          end
+          nil
+        end
+
+        def summary
+          super.slice("fills", "net_pnl", "max_drawdown").merge("days_ended" => @days_ended, "stopped_at" => @stopped_at)
+        end
       end
     end
   end

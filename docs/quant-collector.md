@@ -53,12 +53,16 @@ The report also asks whether each model knows more than the market:
   chance, halfway between buying "up" and what buying "down" implies. A negative
   `error_gap` means the model was closer. `reach` is two standard errors.
 - `bets` splits the filled bets by share price: cheap below 0.3, dear from 0.7.
-  `bets_columns` names the numbers. When `wins` follows `market_expected` and
-  not `model_expected`, the model only believed it had an edge.
-- `limited` replays the same bets with the two `limits`: the most a UTC day may
-  lose, and the most the balance may fall below its best. A bet that could break
-  a limit by losing is not made and ends the day or the whole game, which only
-  a person restarts. `stopped_at` is when that happened.
+  `market_expected` sums the same decision midpoints as `forecast`, adjusted
+  for the chosen side. It is null if any bet in the band lacks a two-sided
+  decision book. The fill price only determines the band.
+- `limited` runs a separate account per model over all decision intents,
+  including those the baseline can no longer afford. Before execution it
+  reserves the worst loss at the limit price including fees. Exceeding the
+  UTC day budget closes that day, and exceeding the drawdown budget stops
+  the account for the rest of the replay, even if the order would not fill.
+  Accepted orders settle at the actual simulated fill price. `stopped_at`
+  identifies the first window blocked by the drawdown limit.
 
 The limits were chosen after these windows were recorded, so a better result
 with them shows a smaller loss, not an edge. The report is one line, because
@@ -133,5 +137,5 @@ before relying on any results.
 - https://docs.polymarket.com/api-reference/markets/get-clob-market-info
 - https://data.chain.link/streams/btc-usd-twap-60s-streams
 
-<!-- © 2026 aiaiaiai · aiaiaiai.org -->
+<!-- © 2026–2027 aiaiaiai · aiaiaiai.org -->
 <!-- SPDX-License-Identifier: MIT -->

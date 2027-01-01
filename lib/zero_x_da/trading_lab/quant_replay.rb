@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 
 require "bigdecimal"
@@ -23,11 +23,12 @@ module ZeroXDA
       ZERO = BigDecimal("0")
 
       # Without a cutoff every window belongs to one phase, `all`, with one account per model.
-      def self.call(rows, holdout_at: nil)
-        new.run(rows, holdout_at)
+      def self.call(rows, holdout_at: nil, limited: nil)
+        new.run(rows, holdout_at, limited)
       end
 
-      def run(rows, cutoff)
+      def run(rows, cutoff, limited = nil)
+        check(!limited || cutoff.nil?, "limited accounts require a single phase")
         check(cutoff.nil? || (cutoff.is_a?(Integer) && cutoff.positive? && (cutoff % 300).zero?), "cutoff must be a positive multiple of 300")
         previous = settled = 0
         source = nil
@@ -76,6 +77,10 @@ module ZeroXDA
           early = row.fetch("decision")
           asks = early.nil? ? nil : book(early, time * 1000, decision, "decision")
           intents = asks ? probs.transform_values { |p| choose(p, asks, fee) } : {}
+          # Admit each independent account before reading the execution book or outcome.
+          admitted = limited&.to_h do |name, account|
+            [name, account.admit(start, intents[name], fee)]
+          end
           # A later snapshot may reject a limit order. It cannot change its side or limit.
           later = row.fetch("execution")
           fills = later.nil? ? nil : book(later, decision + 500, decision + 1_500, "execution")
@@ -90,6 +95,7 @@ module ZeroXDA
           settled = timestamp(row.fetch("resolved_ms"))
           check(settled >= previous * 1000, "resolved before the window closed")
           details = probs.to_h do |name, p|
+            limited.fetch(name).record(p, admitted[name], fills, outcome, fee) if limited
             trade = accounts.fetch(name).record(p, intents[name], fills, outcome, fee)
             trade = trade.merge("status" => "missing_decision") unless asks
             accounts.fetch(name).tally(trade["status"])

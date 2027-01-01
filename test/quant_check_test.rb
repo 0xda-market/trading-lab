@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 
 require "json"
@@ -24,7 +24,7 @@ class QuantCheckTest < Minitest::Test
     windows = [bet(300, "0.1", false, p_up: 0.2), bet(600, "0.29", true, p_up: 0.4), bet(900, "0.3", false, side: "down", p_up: 0.5),
                bet(1200, "0.7", true, side: "down", p_up: 0.1)]
     skipped = { "start" => 1500, "outcome" => "up", "market_up" => nil, "models" => { "m" => { "status" => "skip", "p_up" => 0.9 } } }
-    assert_equal({ "cheap" => [2, 1, 0.6, 0.4], "middle" => [1, 0, 0.5, 0.3], "dear" => [1, 1, 0.9, 0.7] },
+    assert_equal({ "cheap" => [2, 1, 0.6, 1.0], "middle" => [1, 0, 0.5, 0.3], "dear" => [1, 1, 0.9, 0.5] },
                  Check.call(windows + [skipped], "m")["bets"])
   end
 
@@ -44,16 +44,83 @@ class QuantCheckTest < Minitest::Test
     assert_equal({ "windows" => 0, "verdict" => "too few windows" }, forecast(0.9, nil, %w[up] * 90))
   end
 
+  def test_market_expectation_uses_decision_quotes_and_requires_both_sides
+    up = bet(300, "0.45", true).merge("market_up" => 0.52)
+    down = bet(600, "0.35", true, side: "down").merge("market_up" => 0.62)
+    assert_equal 0.9, Check.call([up, down], "m")["bets"]["middle"].last
+    down["market_up"] = nil
+    assert_nil Check.call([up, down], "m")["bets"]["middle"].last
+  end
+
+  def limited(windows)
+    account = Check::LimitedAccount.new
+    windows.each do |window|
+      trade = window.dig("models", "m")
+      price = BigDecimal(trade["price"])
+      intent = account.admit(window["start"], ["up", price, 0], 0)
+      account.record(0.6, intent, { "up" => [price, 5] }, window["outcome"], 0)
+    end
+    account.summary
+  end
+
+  # Keep decisions fixed while varying only later books and outcomes.
+  class FixedReplay < Lab::QuantReplay
+    def forecast(*)
+      MODELS.to_h { |name| [name, 0.8] }
+    end
+  end
+
+  def replay(prices)
+    template = File.foreach(File.expand_path("../examples/quant-synthetic.jsonl", __dir__)).first
+    rows = prices.map.with_index do |price, index|
+      offset = index == prices.size - 1 ? DAY : index * 300
+      row = JSON.parse(template.gsub(/\b1\d{12}\b/) { |ms| (ms.to_i + offset * 1000).to_s }
+                               .gsub(/\b1\d{9}\b/) { |s| (s.to_i + offset).to_s })
+      row["decision"]["up"] = ["0.4", "10"]
+      row["execution"]["up"] = price && [price, "10"]
+      row["fee_rate"] = "0"
+      row["closing_twap"] = index == prices.size - 1 ? "100001" : "99999"
+      row
+    end
+    accounts = FixedReplay::MODELS.to_h { |name| [name, Check::LimitedAccount.new] }
+    result = FixedReplay.call(rows, limited: accounts)
+    [result.dig("summary", "all", "raw"), accounts.fetch("raw").summary]
+  end
+
+  def test_limited_account_trades_after_baseline_bankruptcy
+    base, capped = replay(["0.4"] * 51)
+    assert_equal ["-100.0", 1], [base["net_pnl"], base.dig("statuses", "risk_limit")]
+    assert_equal [3, "-1.0", 1], capped.values_at("fills", "net_pnl", "days_ended")
+  end
+
+  def test_later_improvement_or_missing_fill_cannot_change_admission
+    ["0.18", "0.4", nil].each do |price|
+      _, capped = replay(["0.4", "0.4", price, "0.4"])
+      assert_equal [3, "-1.0", 1], capped.values_at("fills", "net_pnl", "days_ended")
+    end
+    _, capped = replay(["0.18", "0.4"])
+    assert_equal "2.1", capped["net_pnl"]
+  end
+
+  def test_fee_at_limit_can_close_the_day
+    account = Check::LimitedAccount.new
+    intent = ["up", BigDecimal("0.5"), 0]
+    rate = BigDecimal("0.05")
+    account.record(0.8, account.admit(300, intent, rate), { "up" => [BigDecimal("0.48"), 5] }, "down", 0)
+    assert_nil account.admit(600, intent, rate)
+    assert_equal 1, account.summary["days_ended"]
+  end
+
   def test_a_bet_that_could_pass_the_day_limit_ends_that_utc_day_only
     # Two losses of 2 leave 1 for the day. The third bet risks 2, and the cheap one comes too late.
     windows = [bet(300, "0.4", false), bet(600, "0.4", false), bet(900, "0.4", true), bet(1200, "0.1", true), bet(DAY, "0.4", true)]
     assert_equal({ "fills" => 3, "net_pnl" => "-1.0", "max_drawdown" => "4.0", "days_ended" => 1, "stopped_at" => nil },
-                 Check.call(windows, "m")["limited"])
+                 limited(windows))
   end
 
   def test_exactly_the_day_limit_may_be_lost
     windows = [bet(300, "0.5", false), bet(600, "0.5", false), bet(900, "0.1", true)]
-    assert_equal ["-5.0", 1], Check.call(windows, "m")["limited"].values_at("net_pnl", "days_ended")
+    assert_equal ["-5.0", 1], limited(windows).values_at("net_pnl", "days_ended")
   end
 
   def test_the_game_stops_for_good_before_it_falls_past_the_peak_limit
@@ -61,7 +128,7 @@ class QuantCheckTest < Minitest::Test
     windows << bet(9 * DAY, "0.1", true)
     # The peak is 3. Five losses of 2 reach the limit, so the sixth bet is refused and nothing follows.
     assert_equal({ "fills" => 6, "net_pnl" => "-7.0", "max_drawdown" => "10.0", "days_ended" => 0, "stopped_at" => "1970-01-04T00:05:00Z" },
-                 Check.call(windows, "m")["limited"])
+                 limited(windows))
   end
 
   def test_the_replay_records_the_chance_the_market_gave
