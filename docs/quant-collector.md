@@ -46,6 +46,24 @@ would return if every price paid were fair. A range that contains zero is not
 evidence of profit or loss, and four models are compared at once, so one of
 them can look good by chance. Below 30 trades there is no verdict.
 
+The report also asks whether each model knows more than the market:
+
+- `forecast` uses every window with a fresh book on both sides, bet or not. It
+  compares the squared error of the model's chance with that of the market's
+  chance, halfway between buying "up" and what buying "down" implies. A negative
+  `error_gap` means the model was closer. `reach` is two standard errors.
+- `bets` splits the filled bets by share price: cheap below 0.3, dear from 0.7.
+  `bets_columns` names the numbers. When `wins` follows `market_expected` and
+  not `model_expected`, the model only believed it had an edge.
+- `limited` replays the same bets with the two `limits`: the most a UTC day may
+  lose, and the most the balance may fall below its best. A bet that could break
+  a limit by losing is not made and ends the day or the whole game, which only
+  a person restarts. `stopped_at` is when that happened.
+
+The limits were chosen after these windows were recorded, so a better result
+with them shows a smaller loss, not an edge. The report is one line, because
+infra keeps only the first 4 KiB of a job's answer.
+
 In the production image the directory is `/var/lib/quant`, the mount point of the
 capture's volume. The workload is declared in `aiaiaiai-org/infra`. Run the
 **Request quant report** workflow to read its report. The answer is public and

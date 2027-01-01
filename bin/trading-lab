@@ -293,7 +293,8 @@ begin
   when "quant-report"
     require_relative "../lib/zero_x_da/trading_lab/quant_report"
     raise ArgumentError, "expected DIRECTORY" unless ARGV.size == 1
-    puts JSON.pretty_generate(ZeroXDA::TradingLab::QuantReport.call(ARGV.first))
+    # One line: infra's job answer keeps only the first 4 KiB.
+    puts JSON.generate(ZeroXDA::TradingLab::QuantReport.call(ARGV.first))
   when "collect-okx" then collect_okx(ARGV)
   when "collect-telegram" then collect_telegram(ARGV)
   when "watch-leaders" then watch_leaders(ARGV)

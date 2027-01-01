@@ -95,7 +95,7 @@ module ZeroXDA
             accounts.fetch(name).tally(trade["status"])
             [name, trade.merge("p_up" => p)]
           end
-          results << { "start" => start, "phase" => phase, "outcome" => outcome,
+          results << { "start" => start, "phase" => phase, "outcome" => outcome, "market_up" => asks && market(asks),
                        "decision_ms" => decision, "execution_ms" => later&.fetch("ms"),
                        "resolved_ms" => row["resolved_ms"], "models" => details }
         rescue KeyError, ArgumentError, TypeError, NoMethodError => e
@@ -196,6 +196,12 @@ module ZeroXDA
           wins += 1 if right >= 60
         end
         wins.fdiv(PATHS)
+      end
+
+      # The market's own chance of "up": halfway between buying up and the price that buying down implies.
+      def market(asks)
+        return unless asks.size == 2
+        ((asks["up"].first + 1 - asks["down"].first) / 2).to_f
       end
 
       def choose(p, asks, rate)
