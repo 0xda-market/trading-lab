@@ -193,6 +193,14 @@ class OkxMarkHistoryTest < Minitest::Test
     assert_operator history.funding(NAME, START - 700 * HOUR + 5, START).keys.min, :<=, START - 700 * HOUR + 5
   end
 
+  def test_the_price_of_a_moment_is_its_minutes_open
+    okx = Object.new
+    okx.define_singleton_method(:data) { |_path, query, **| query["bar"] == "1m" ? [[START.to_s, "100", "101", "99", "100", "1"]] : [] }
+    history = Lab::OkxMarkHistory.new(okx: okx)
+    assert_equal BigDecimal("100"), history.price(NAME, START + 59_999)
+    assert_raises(Lab::OkxMarkHistory::Missing) { history.price(NAME, START + 60_000) }
+  end
+
   def test_what_okx_does_not_serve_is_missing
     gone = FakeOkx.new.tap { |okx| okx.failure = true }
     %i[hours maintenance].each { |part| assert_raises(Lab::OkxMarkHistory::Missing) { load(gone).public_send(part, NAME) } }

@@ -9,6 +9,7 @@ require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
 require_relative "lead_copy_result"
 require_relative "lead_copy_leverage"
+require_relative "lead_copy_late_ends"
 
 module ZeroXDA
   module TradingLab
@@ -16,7 +17,7 @@ module ZeroXDA
     # saw, which of them the freshness policy let through and why the rest were held back, how many
     # notifications were queued and delivered, and how closes relate to announced openings. `copies`
     # adds what copying those openings would have returned on average, and `leverage` the same with the
-    # stake levered; that one reads OKX, so it is there only when a `history` is given. Counts and averages only: no
+    # stake levered. Given OKX clients (`history`, and `leaders` for ends the watcher missed) it reads OKX. Counts and averages only: no
     # trader code, owner reference, instrument or price ever appears, because the answer may be published.
     class LeadWatchReport
       S = ResearchStore::SCHEMA
@@ -24,9 +25,10 @@ module ZeroXDA
       MAX_HOURS = 168
       MAX_OPENINGS = 20_000
 
-      def initialize(store, history: nil, clock: -> { Time.now.utc })
+      def initialize(store, history: nil, leaders: nil, clock: -> { Time.now.utc })
         @store = store
         @history = history
+        @leaders = leaders
         @clock = clock
       end
 
@@ -48,6 +50,7 @@ module ZeroXDA
           }
         end
         rows = LeadWatchStore.new(@store).copies
+        rows, report["late_ends"] = LeadCopyLateEnds.new(okx: @leaders, history: @history).call(rows, now: now) if @leaders && @history
         report["copies"] = LeadCopyResult.call(rows, now: now, since: now - (hours * 3600))
         report["leverage"] = LeadCopyLeverage.new(@history).call(rows, now: now) if @history
         report
