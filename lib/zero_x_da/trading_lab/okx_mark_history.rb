@@ -45,7 +45,22 @@ module ZeroXDA
       end
 
       # Settlement time in ms to the rate a long paid.
-      def funding(instrument) = value(@funding, instrument)
+      def funding(instrument, from, to)
+        rates = value(@funding, instrument)
+        previous = rates.keys.select { |at| at <= from }.max
+        raise Missing unless previous
+
+        # Shorter schedules vary by contract. Eight hours is the longest regular interval.
+        rates.each_key do |at|
+          next if at <= from
+          break if at >= to
+          raise Missing if at - previous > 8 * HOUR
+          previous = at
+        end
+        raise Missing if to - previous > 8 * HOUR
+
+        rates
+      end
       def maintenance(instrument) = value(@maintenance, instrument)
 
       private
@@ -80,13 +95,13 @@ module ZeroXDA
         found
       end
 
-      # Walks back past `from`, so a series cut short cannot pass for a position without payments.
+      # Keep recent pages even when the oldest holding predates retained settlements.
       def settlements(instrument, from, to)
         rates = {}
         cursor = to + 1
         while cursor > from
           rows = read(FUNDING, { "instId" => instrument, "after" => cursor.to_s, "limit" => "400" }, Hash)
-          raise Missing if rows.empty?
+          break if rows.empty?
           rows.each do |row|
             at, rate = stamp(row["fundingTime"]), number(row["realizedRate"])
             raise Missing unless row["instId"] == instrument && at && at < cursor && rate
@@ -94,7 +109,7 @@ module ZeroXDA
           end
           cursor = rates.keys.min
         end
-        rates
+        rates.sort.to_h
       end
 
       def tier(instrument)

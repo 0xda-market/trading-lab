@@ -77,7 +77,7 @@ module ZeroXDA
       # What the follower received at each settlement while in, as a share of the notional at entry.
       def funding(item)
         hours = @history.hours(item["instrument"])
-        @history.funding(item["instrument"]).select { |at, _| at > item[:from] && at < item[:to] }.to_h do |at, rate|
+        @history.funding(item["instrument"], item[:from], item[:to]).select { |at, _| at > item[:from] && at < item[:to] }.to_h do |at, rate|
           candle = hours[at / HOUR * HOUR] || raise(OkxMarkHistory::Missing)
           [at, -item[:sign] * rate * candle[:open] / item[:entry]]
         end
@@ -87,17 +87,27 @@ module ZeroXDA
       # in part is read by the minute before it counts.
       def liquidated?(item, times, payments)
         hours = @history.hours(item["instrument"])
-        (item[:from] / HOUR * HOUR...item[:to]).step(HOUR).any? do |hour|
+        uncertain = false
+        (item[:from] / HOUR * HOUR...item[:to]).step(HOUR) do |hour|
           candle = hours[hour] || raise(OkxMarkHistory::Missing)
           received = payments.sum { |at, value| at <= hour ? value : 0 }
-          next false unless short?(item, times, candle, received)
-          next true if hour >= item[:from] && hour + HOUR <= item[:to]
+          next unless short?(item, times, candle, received)
+          return true if hour >= item[:from] && hour + HOUR <= item[:to]
 
           minutes = @history.minutes(item["instrument"], hour)
-          first = [(item[:from] + MINUTE - 1) / MINUTE * MINUTE, hour].max
-          last = [item[:to] / MINUTE * MINUTE, hour + HOUR].min
-          (first...last).step(MINUTE).any? { |at| short?(item, times, minutes[at] || raise(OkxMarkHistory::Missing), received) }
+          first = [item[:from] / MINUTE * MINUTE, hour].max
+          last = [item[:to], hour + HOUR].min
+          (first...last).step(MINUTE) do |at|
+            next unless short?(item, times, minutes[at] || raise(OkxMarkHistory::Missing), received)
+            return true if at >= item[:from] && at + MINUTE <= item[:to]
+
+            # An edge extreme may fall outside the holding. A later full candle can still prove liquidation.
+            uncertain = true
+          end
         end
+        raise OkxMarkHistory::Missing if uncertain
+
+        false
       end
 
       def short?(item, times, candle, received)

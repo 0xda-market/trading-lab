@@ -634,12 +634,13 @@ stake of isolated margin, at 1x, 3x and the leverage the trader opened with, as 
 
 - **Liquidation.** The stake is gone once OKX's mark price leaves less than the contract's maintenance margin and the closing
   fee. Hours are read first, and minutes where the follower was in for part of an hour. He adds no margin, and no position
-  costs more than its stake and entry fee. Funding is counted.
+  costs more than its stake and entry fee. Funding coverage is checked per copy. Gaps longer than eight hours invalidate coverage.
+  Missing payments on shorter schedules can be indistinguishable from a schedule change.
 - **Reading it.** `without_liquidation` is the average if stakes could go below zero and come back: `after_fees` above it
   means the limit of the stake saved money, below it that liquidations threw away trades that recovered.
   `liquidated_but_ended_in_plus` counts those.
-- **Left out.** Copies of a trader above 20x, or with unknown leverage. `no_end` and `no_history` (OKX no longer serves the
-  contract) have no result and make a verdict conditional, as above. A levered stake cannot lose more than about 100%, so a
+- **Left out.** Copies of a trader above 20x, or with unknown leverage. `no_end` and `no_history` (missing data or an
+  ambiguous liquidation in a partially held minute) have no result and make a verdict conditional, as above. A levered stake cannot lose more than about 100%, so a
   sign that only a worse average would undo holds whatever those copies did.
 - **Limits.** It assumes the smallest margin tier, the trader's leverage at the opening, and one stake per position, however
   often he added to his. It says nothing about a bank that runs out of stakes.

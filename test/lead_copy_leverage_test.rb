@@ -24,7 +24,7 @@ class LeadCopyLeverageTest < Minitest::Test
 
     def load(*args) = @loads << args
     def hours(name) = @missing.include?(name) ? raise(Lab::OkxMarkHistory::Missing) : candles(@hours)
-    def funding(_name) = @funding.transform_values { |rate| BigDecimal(rate) }
+    def funding(_name, _from, _to) = @funding.transform_values { |rate| BigDecimal(rate) }
     def maintenance(_name) = BigDecimal("0.005")
 
     def minutes(_name, _hour)
@@ -96,6 +96,21 @@ class LeadCopyLeverageTest < Minitest::Test
     [ms(9, 30), ms(11, 29)].each do |inside|
       assert_equal 20, report(copies("102"), FakeHistory.new(hours: hours, minutes: { inside => [80, 100] }))["levels"]["trader"]["liquidated"]
     end
+  end
+
+  def test_ambiguous_minutes_do_not_count_as_survival
+    rows = copies("102", entry_observed_at: (ENTERED + 10).iso8601, exit_observed_at: (ENTERED + 7250).iso8601)
+    [ms(9, 30), ms(11, 30)].each do |edge|
+      history = FakeHistory.new(hours: { edge / HOUR * HOUR => [80, 100] }, minutes: { edge => [80, 100] })
+      assert_equal 20, report(rows, history)["unknown"]["no_history"]
+    end
+    rows.each { |row| row["exit_observed_at"] = (ENTERED + 50).iso8601 }
+    hours = { ms(9) => [80, 100] }
+    assert_equal 20, report(rows, FakeHistory.new(hours: hours))["trades"]
+    history = FakeHistory.new(hours: hours, minutes: { ms(9, 30) => [80, 100] })
+    assert_equal 0, report(rows, history)["trades"]
+    history.define_singleton_method(:minutes) { |*| {} }
+    assert_equal 0, report(rows, history)["trades"]
   end
 
   def test_funding_is_paid_on_the_whole_position
@@ -175,16 +190,31 @@ class OkxMarkHistoryTest < Minitest::Test
     assert_equal [START - 700 * HOUR, START - HOUR], history.hours(NAME).keys.minmax
     assert_equal 700, history.hours(NAME).size
     assert_equal BigDecimal("0.004"), history.maintenance(NAME)
-    assert_operator history.funding(NAME).keys.min, :<=, START - 700 * HOUR + 5
+    assert_operator history.funding(NAME, START - 700 * HOUR + 5, START).keys.min, :<=, START - 700 * HOUR + 5
   end
 
   def test_what_okx_does_not_serve_is_missing
     gone = FakeOkx.new.tap { |okx| okx.failure = true }
-    %i[hours funding maintenance].each { |part| assert_raises(Lab::OkxMarkHistory::Missing) { load(gone).public_send(part, NAME) } }
+    %i[hours maintenance].each { |part| assert_raises(Lab::OkxMarkHistory::Missing) { load(gone).public_send(part, NAME) } }
+    assert_raises(Lab::OkxMarkHistory::Missing) { load(gone).funding(NAME, START - HOUR, START) }
     short = FakeOkx.new.tap { |okx| okx.oldest = START - 10 * HOUR }
-    assert_raises(Lab::OkxMarkHistory::Missing) { load(short).funding(NAME) }
+    history = load(short)
+    assert_raises(Lab::OkxMarkHistory::Missing) { history.funding(NAME, START - 700 * HOUR, START) }
+    assert history.funding(NAME, START - 3 * HOUR, START).key?(START - 2 * HOUR)
     gap = FakeOkx.new.tap { |okx| okx.gap = START - 5 * HOUR }
     assert_nil load(gap).hours(NAME)[START - 5 * HOUR]
+  end
+
+  def test_missing_settlement_only_invalidates_affected_holdings
+    okx = FakeOkx.new
+    def okx.data(path, query, **options)
+      rows = super
+      return rows unless path.include?("funding")
+      rows.reject { |row| row["fundingTime"] == (START - 16 * HOUR).to_s }
+    end
+    history = load(okx)
+    assert_raises(Lab::OkxMarkHistory::Missing) { history.funding(NAME, START - 17 * HOUR, START) }
+    assert history.funding(NAME, START - HOUR, START)
   end
 
   def test_the_budget_ends_in_missing_not_in_an_endless_report
