@@ -153,7 +153,8 @@ def watch_report(argv)
   raise ArgumentError, "unexpected arguments" unless argv.empty?
   store = lab::ResearchStore.from_env
   raise ArgumentError, "#{lab::ResearchStore::URL_VARIABLE} is not set" unless store
-  puts JSON.generate(lab::LeadWatchReport.new(store, history: lab::OkxMarkHistory.new).call(hours: hours))
+  leaders = lab::OkxLeadTraders.coordinated(store.independent_connection)
+  puts JSON.generate(lab::LeadWatchReport.new(store, history: lab::OkxMarkHistory.new, leaders: leaders).call(hours: hours))
 end
 
 def watch_leaders(argv)

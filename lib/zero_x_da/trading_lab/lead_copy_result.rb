@@ -15,10 +15,11 @@ module ZeroXDA
     # An opening that could not be copied is known before entry and is left out: hidden, seen late or
     # without a price to enter at. Every other opening is a copy and has to end somewhere, or the
     # result would flatter traders who keep their losers open. A copy is either
-    #   quoted   left at the bid or ask the lab kept when it saw the position gone, however late that was:
-    #            a follower who acts on the lab's news had no other price
-    #   marked   still open, at the mark price of a read made just now: a valuation, not an exit
-    #   unknown  neither. Nothing is assumed about it; the verdict says what it would take to undo it
+    #   quoted     left at the bid or ask the lab kept when it saw the position gone, however late that was:
+    #              a follower who acts on the lab's news had no other price
+    #   estimated  closed while nobody was reading the trader; see LeadCopyLateEnds
+    #   marked     still open, at the mark price of a read made just now: a valuation, not an exit
+    #   unknown    neither. Nothing is assumed about it; the verdict says what it would take to undo it
     module LeadCopyResult
       FEE = BigDecimal(LeadTraderScore::FEE_BPS.to_s) / 10_000
       # Below either of these an average says nothing and is not given.
@@ -29,6 +30,8 @@ module ZeroXDA
       MIN_PERIODS = 10
       MIN_EFFECTIVE_PERIODS = 5
       DAY = 86_400
+      # What is said of each kind of end; the rest only of all of them together.
+      PART = %w[trades traders wins leader after_fees median worst].freeze
 
       module_function
 
@@ -61,7 +64,7 @@ module ZeroXDA
           left = LeadTraderScore.parse_time(row["exit_observed_at"])
           usable = left && left.between?(row["entered"], now) && LeadTraderScore.usable?(row["exit_quote"]) && directional?(row, "exit")
           return row.merge("end" => "unknown") unless usable
-          row.merge(returns(row, row["exit_quote"].fetch(side(row, "exit")), row["close_price"]), "end" => "quoted", "held" => left - row["entered"])
+          row.merge(returns(row, row["exit_quote"].fetch(side(row, "exit")), row["close_price"]), "end" => row["late_end"] ? "estimated" : "quoted", "held" => left - row["entered"])
         end
       end
 
@@ -95,12 +98,12 @@ module ZeroXDA
 
       def cohort(copies)
         refused, taken = copies.partition { |item| item["refused"] }
-        ends = %w[quoted marked unknown].to_h { |name| [name, taken.select { |item| item["end"] == name }] }
+        ends = %w[quoted estimated marked unknown].to_h { |name| [name, taken.select { |item| item["end"] == name }] }
         still_open = ends["unknown"].count { |item| item["status"] == "open" }
         { "openings" => copies.size, "not_copyable" => refused.map { |item| item["refused"] }.tally.sort.to_h,
           "unknown" => { "open_out_of_sight" => still_open, "gone_without_quote" => ends["unknown"].size - still_open },
-          "quoted" => result(ends["quoted"]), "marked" => result(ends["marked"]),
-          "together" => result(ends["quoted"] + ends["marked"], unknown: ends["unknown"].size) }
+          **%w[quoted estimated marked].to_h { |name| [name, result(ends[name]).slice(*PART)] },
+          "together" => result(ends["quoted"] + ends["estimated"] + ends["marked"], unknown: ends["unknown"].size) }
       end
 
       # Only a result that accounts for every copy (`unknown` is given) gets a verdict.

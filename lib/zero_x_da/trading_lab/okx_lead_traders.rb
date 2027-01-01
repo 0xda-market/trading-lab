@@ -175,6 +175,25 @@ module ZeroXDA
         raise
       end
 
+      # What became of one position: its close ("closed", as in `closes`), the position itself while it
+      # is open ("open"), or nil when OKX lists it in neither. Both lists run from the newest id and
+      # `after` starts below an id, so one row is enough to tell.
+      def ending(unique_code, sub_position_id)
+        raise ArgumentError, "unique_code is invalid" unless UNIQUE_CODE.match?(unique_code.to_s)
+        raise ArgumentError, "sub_position_id is invalid" unless SUB_POSITION_ID.match?(sub_position_id.to_s)
+        code = unique_code.to_s
+        query = { "instType" => "SWAP", "uniqueCode" => code, "after" => (Integer(sub_position_id.to_s, 10) + 1).to_s, "limit" => "1" }
+        find = lambda do |path|
+          row = @okx.data(path, query, retry_transient: true).find { |item| item["subPosId"] == sub_position_id.to_s }
+          raise Error, "OKX position belongs to another trader" if row && row["uniqueCode"] != code
+          row
+        end
+        past = find.call(POSITIONS_PATH)
+        return close(past, past["subPosId"]).merge("status" => "closed") if past && past["closeTime"].to_s != ""
+        current = find.call(CURRENT_POSITIONS_PATH)
+        current && current_position(current, code).merge("status" => "open")
+      end
+
       # One trader's 90-day record, from the public pnl and stats endpoints: cumulative PnL and
       # return as of the latest day, the change of that cumulative return over the last day, and
       # win ratio with profitable and losing days. Read-only, no credentials.

@@ -63,6 +63,13 @@ module ZeroXDA
       end
       def maintenance(instrument) = value(@maintenance, instrument)
 
+      # The mark price at the start of the minute that holds this time.
+      def price(instrument, at)
+        minute = at / MINUTE * MINUTE
+        found = attempt { candles(instrument, "1m", MINUTE, minute, minute + MINUTE) } || raise(Missing)
+        (found[minute] || raise(Missing))[:open]
+      end
+
       private
 
       def value(known, key)
