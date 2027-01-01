@@ -4,7 +4,8 @@
 # Asks aiaiaiai-org/infra to run the lead watcher's `watch-report` in its container and prints the
 # answer: counts of what the watcher saw, announced and delivered over the last hours, and why. Holds
 # no credential for infra: it files a job request in this repository and reads infra's public answer
-# (infra docs/producer-jobs.md). The report is counts only, never a trader, owner or price. Changes
+# (infra docs/producer-jobs.md). It also says what copying
+# the openings would have returned on average. The report never names a trader, owner or price. Changes
 # nothing on any server.
 name: Request watcher report
 

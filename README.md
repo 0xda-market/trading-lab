@@ -602,11 +602,34 @@ Omit the file to emit no news. This command never sends Telegram messages and do
 
 ### Why did (or didn't) an alert happen
 
-`bundle exec ruby bin/trading-lab watch-report [--hours N]` prints counts only (no trader code, owner, instrument or
-price): the events the watcher recorded; every `opened` event run through the same freshness policy that decides
+`bundle exec ruby bin/trading-lab watch-report [--hours N]` prints counts and averages only (no trader code, owner,
+instrument or price): the events the watcher recorded; every `opened` event run through the same freshness policy that decides
 whether it is announced, with its reasons (`fresh`, `late`, `first_read`, `blind_gap`, …) and the lag and gap in
 seconds; notifications queued per kind and what the consumer did with them; and how confirmed closes relate to
-announced openings (a close can be told about a position whose opening never was). The **Request watcher report**
+announced openings (a close can be told about a position whose opening never was).
+
+`copies` answers whether copying pays at all: every opening the watcher saw live, of every trader, as percent per trade,
+unlevered, on equal stakes and after a taker fee on both sides. `leader` is his own result, `before_fees` what the lab's
+delay leaves of it and `after_fees` what the follower keeps.
+
+- **Left out.** `not_copyable` counts openings a follower could not have entered, all known at the opening: hidden or
+  without a quote, seen late, without a side.
+- **Ends.** Every other opening has to end, because closed trades alone flatter a trader who keeps his losers open.
+  `quoted` copies left at the bid or ask the lab kept when it saw the position gone, however late, because a follower
+  who acts on the lab's news had no other price. `marked` ones are still open and valued at a mark at most 10 minutes
+  old: a valuation, not an exit. `unknown` copies have neither: open but out of the lab's sight, or gone without a quote.
+- **Reach.** Traders move together when the market does, for as long as they hold. So the record is cut into periods of
+  `period_days`, longer than nine holdings in ten, and one period of openings counts as one observation. `reach` adds two
+  standard errors by trader and two by period. The longest holdings still tie neighbouring periods together.
+- **Verdict.** It covers quoted and marked copies `together` and needs 20 trades, 10 periods and five traders' worth of
+  trades. `indicative gain` and `indicative loss` are signs to test further, not proof. With unknown copies the sign is
+  `conditional`, and `undone_if_unknown_average` is the average return that would bring it back to the edge of luck.
+  Nothing is assumed about what they really returned. Inside the reach it is `within luck`.
+
+`window` holds the positions opened in the last N hours, so it rarely has the days for a verdict; `all` is the whole
+record. Funding is not counted, and the traders are those people chose to follow, not a random sample.
+
+The **Request watcher report**
 workflow runs it in the watcher's container through infra's Relay jobs and prints the answer.
 
 ### Sending it (manual)
