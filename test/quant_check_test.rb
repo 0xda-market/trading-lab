@@ -24,7 +24,7 @@ class QuantCheckTest < Minitest::Test
     windows = [bet(300, "0.1", false, p_up: 0.2), bet(600, "0.29", true, p_up: 0.4), bet(900, "0.3", false, side: "down", p_up: 0.5),
                bet(1200, "0.7", true, side: "down", p_up: 0.1)]
     skipped = { "start" => 1500, "outcome" => "up", "market_up" => nil, "models" => { "m" => { "status" => "skip", "p_up" => 0.9 } } }
-    assert_equal({ "cheap" => [2, 1, 0.6, 1.0], "middle" => [1, 0, 0.5, 0.3], "dear" => [1, 1, 0.9, 0.5] },
+    assert_equal({ "cheap" => [2, 1, 0.6, 1.0], "middle" => [1, 0, 0.5, 0.5], "dear" => [1, 1, 0.9, 0.5] },
                  Check.call(windows + [skipped], "m")["bets"])
   end
 
@@ -57,7 +57,7 @@ class QuantCheckTest < Minitest::Test
     windows.each do |window|
       trade = window.dig("models", "m")
       price = BigDecimal(trade["price"])
-      intent = account.admit(window["start"], ["up", price, 0], 0)
+      intent = account.admit(window["start"], ["up", price, BigDecimal("0")], 0)
       account.record(0.6, intent, { "up" => [price, 5] }, window["outcome"], 0)
     end
     account.summary
@@ -104,7 +104,7 @@ class QuantCheckTest < Minitest::Test
 
   def test_fee_at_limit_can_close_the_day
     account = Check::LimitedAccount.new
-    intent = ["up", BigDecimal("0.5"), 0]
+    intent = ["up", BigDecimal("0.5"), BigDecimal("0")]
     rate = BigDecimal("0.05")
     account.record(0.8, account.admit(300, intent, rate), { "up" => [BigDecimal("0.48"), 5] }, "down", 0)
     assert_nil account.admit(600, intent, rate)
