@@ -106,7 +106,8 @@ class QuantCheckTest < Minitest::Test
     account = Check::LimitedAccount.new
     intent = ["up", BigDecimal("0.5"), BigDecimal("0")]
     rate = BigDecimal("0.05")
-    account.record(0.8, account.admit(300, intent, rate), { "up" => [BigDecimal("0.48"), 5] }, "down", 0)
+    account.record(0.8, account.admit(300, intent, rate), { "up" => [BigDecimal("0.48"), 5] }, "down", rate)
+    assert_equal "-2.4624", account.summary["net_pnl"]
     assert_nil account.admit(600, intent, rate)
     assert_equal 1, account.summary["days_ended"]
   end
