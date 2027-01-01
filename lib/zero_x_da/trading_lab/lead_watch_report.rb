@@ -1,4 +1,4 @@
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 # frozen_string_literal: true
 
@@ -6,14 +6,16 @@ require "json"
 require "time"
 require_relative "research_store"
 require_relative "lead_watch_notifications"
+require_relative "lead_watch_store"
+require_relative "lead_copy_result"
 
 module ZeroXDA
   module TradingLab
     # Read-only counts that explain what the lead watcher did over a window: how many openings it
     # saw, which of them the freshness policy let through and why the rest were held back, how many
-    # notifications were queued and delivered, and how closes relate to announced openings. Counts
-    # only: no trader code, owner reference, instrument or price ever appears, because the answer
-    # may be published.
+    # notifications were queued and delivered, and how closes relate to announced openings. `copies`
+    # adds what copying those openings would have returned on average. Counts and averages only: no
+    # trader code, owner reference, instrument or price ever appears, because the answer may be published.
     class LeadWatchReport
       S = ResearchStore::SCHEMA
       MIN_HOURS = 1
@@ -41,7 +43,7 @@ module ZeroXDA
             "traders" => traders(db, now),
             "subscriptions" => subscriptions(db)
           }
-        end
+        end.merge("copies" => LeadCopyResult.call(LeadWatchStore.new(@store).copies, now: now, since: now - (hours * 3600)))
       end
 
       private

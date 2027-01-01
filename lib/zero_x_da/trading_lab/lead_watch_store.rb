@@ -1,4 +1,4 @@
-# © 2026 aiaiaiai · aiaiaiai.org
+# © 2026–2027 aiaiaiai · aiaiaiai.org
 # SPDX-License-Identifier: MIT
 # frozen_string_literal: true
 
@@ -403,6 +403,14 @@ module ZeroXDA
         WHERE s.unique_code = $1 AND s.status = 'closed'
         ORDER BY s.exchange_closed_at, s.sub_position_id::numeric
       SQL
+
+      # Every position the lab saw open live, of every trader and in any state, as LeadCopyResult reads it.
+      COPIES_SQL = TRADES_SQL.sub("SELECT s.sub_position_id,", "SELECT s.unique_code, s.status, s.mark_price, s.last_seen_at, s.sub_position_id,")
+                             .sub(/WHERE s\.unique_code = \$1 AND s\.status = 'closed'\nORDER BY .*\n\z/, "ORDER BY o.id\n").freeze
+
+      def copies
+        @store.with { |db| db.exec(COPIES_SQL).map { |row| trade(row).merge(row.slice("unique_code", "status", "mark_price", "last_seen_at")) } }
+      end
 
       private
 
