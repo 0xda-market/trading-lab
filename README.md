@@ -618,8 +618,8 @@ delay leaves of it and `after_fees` what the follower keeps.
   `quoted` copies left at the bid or ask the lab kept when it saw the position gone, however late, because a follower
   who acts on the lab's news had no other price. `marked` ones are still open and valued at a mark at most 10 minutes
   old: a valuation, not an exit. The watcher stops reading a trader nobody follows, so the report asks OKX about each
-  position left behind, by its id (`late_ends` counts the answers). One still open is `marked`; one that closed is
-  `estimated`, leaving at OKX's mark price 330 seconds after the trader, without the spread. `unknown` copies have no end
+  position left behind, by its id (`late_ends` counts the answers). An open recovery is `marked` at the opening mark of the report's UTC minute.
+  A closed recovery is `estimated` at the first minute open at least 330 seconds after the trader closed, without the spread. `unknown` copies have no end
   even so.
 - **Reach.** Traders move together when the market does, for as long as they hold. So the record is cut into periods of
   `period_days`, longer than nine holdings in ten, and one period of openings counts as one observation. `reach` adds two

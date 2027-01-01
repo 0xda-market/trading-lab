@@ -59,7 +59,7 @@ module ZeroXDA
           fresh = seen && (now - seen).between?(0, LeadTraderScore::MAX_LAG_SECONDS) && LeadTraderScore.positive?(row["mark_price"])
           return row.merge("end" => "unknown") unless fresh
           mark = row["mark_price"]
-          row.merge(returns(row, mark, mark), "end" => "marked", "held" => now - row["entered"])
+          row.merge(returns(row, mark, mark), "end" => "marked", "held" => (row["late_mark"] ? seen : now) - row["entered"])
         else
           left = LeadTraderScore.parse_time(row["exit_observed_at"])
           usable = left && left.between?(row["entered"], now) && LeadTraderScore.usable?(row["exit_quote"]) && directional?(row, "exit")

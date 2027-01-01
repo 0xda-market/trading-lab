@@ -12,7 +12,7 @@ module ZeroXDA
   module TradingLab
     # The watcher stops reading a trader nobody follows any more, and his open positions stay without an
     # end in LeadCopyResult. This asks OKX about each of them by its id and returns the rows completed:
-    # still open at today's mark price, or closed, leaving at OKX's mark price LAG after the trader did.
+    # still open at today's mark price, or closed, leaving at OKX's mark price at the first minute boundary at least LAG seconds after the trader did.
     # Such an exit is an estimate (`late_end`): the lab kept no quote, and the spread is not in it. What
     # OKX does not say stays unknown. Writes nothing.
     class LeadCopyLateEnds
@@ -46,9 +46,11 @@ module ZeroXDA
       def find(row, now)
         ending = @okx.ending(row["unique_code"], row["sub_position_id"])
         return ["not_found", {}] unless ending
-        return still_open(ending, now) if ending["status"] == "open"
+        return still_open(row, now) if ending["status"] == "open"
 
-        left = Time.at(Rational(ending["closed_at_ms"], 1000)).utc + LAG
+        target = ending["closed_at_ms"] + LAG * 1000
+        minute = OkxMarkHistory::MINUTE
+        left = Time.at((target + minute - 1) / minute * 60).utc
         return ["closed_just_now", {}] if left > now
         price = @history.price(row["instrument"], (left.to_r * 1000).to_i).to_s("F")
         ["closed", { "status" => "closed", "late_end" => true, "close_price" => ending["close_price"], "exchange_closed_at" => ending["closed_at"],
@@ -59,9 +61,14 @@ module ZeroXDA
         ["failed", {}]
       end
 
-      def still_open(ending, now)
-        return ["open_without_price", {}] unless ending["mark_price"]
-        ["open", { "mark_price" => ending["mark_price"], "last_seen_at" => now.iso8601(6) }]
+      def still_open(row, now)
+        # The lookup may finish minutes after the snapshot. Value at the snapshot's minute open.
+        at = Time.at(now.to_i / 60 * 60).utc
+        return ["open_without_price", {}] if at < Time.parse(row["entry_observed_at"].to_s)
+        price = @history.price(row["instrument"], at.to_i * 1000)
+        ["open", { "mark_price" => price.to_s("F"), "last_seen_at" => at.iso8601(6), "late_mark" => true }]
+      rescue OkxMarkHistory::Missing
+        ["open_without_price", {}]
       end
     end
   end

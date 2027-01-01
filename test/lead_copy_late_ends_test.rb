@@ -42,19 +42,39 @@ class LeadCopyLateEndsTest < Minitest::Test
 
   def test_a_close_nobody_saw_is_left_at_the_mark_after_the_usual_delay
     left = NOW - 3600
-    rows, counts = call([row("1")], { "1" => closed(left) }, { ["BTC-USDT-SWAP", (left.to_i + 330) * 1000] => BigDecimal("102") })
+    rows, counts = call([row("1")], { "1" => closed(left) }, { ["BTC-USDT-SWAP", (left.to_i + 360) * 1000] => BigDecimal("102") })
     copy = Lab::LeadCopyResult.copy(rows.first, NOW)
     # Out at 102 after two fees; the trader at 103.
-    assert_equal ["estimated", "0.019", "0.03", 86_400 - 3600 + 330], copy.values_at("end", "follower_return", "leader_return", "held")
+    assert_equal ["estimated", "0.019", "0.03", 86_400 - 3600 + 360], copy.values_at("end", "follower_return", "leader_return", "held")
     assert_equal({ "closed" => 1 }, counts)
     all = Lab::LeadCopyResult.call(rows, now: NOW, since: NOW - 100)["all"]
     assert_equal [1, 0, 1], [all["estimated"]["trades"], all["quoted"]["trades"], all["together"]["trades"]]
   end
 
   def test_a_position_still_open_is_valued_now
-    rows, counts = call([row("1")], { "1" => { "status" => "open", "mark_price" => "90" } })
+    answers = { "1" => { "status" => "open", "mark_price" => "150" } }
+    history = History.new({ ["BTC-USDT-SWAP", NOW.to_i * 1000] => BigDecimal("90") })
+    rows, counts = Lab::LeadCopyLateEnds.new(okx: Okx.new(answers), history: history).call([row("1")], now: NOW + 49)
+    assert_equal 86_400, Lab::LeadCopyResult.copy(rows.first, NOW + 49)["held"]
     assert_equal ["marked", "-0.101"], Lab::LeadCopyResult.copy(rows.first, NOW).values_at("end", "follower_return")
     assert_equal({ "open" => 1 }, counts)
+  end
+
+  def test_exact_minute_and_fractional_delay_do_not_use_an_early_price
+    exact = closed(NOW - 330)
+    later = exact.merge("closed_at_ms" => exact["closed_at_ms"] + 1)
+    rows, counts = call([row("1"), row("2")], { "1" => exact, "2" => later }, { ["BTC-USDT-SWAP", NOW.to_i * 1000] => BigDecimal("101") })
+    assert_equal %w[estimated unknown], rows.map { |item| Lab::LeadCopyResult.copy(item, NOW)["end"] }
+    assert_equal({ "closed" => 1, "closed_just_now" => 1 }, counts)
+  end
+
+  def test_price_endpoint_refusals_stop_recovery
+    client = Object.new
+    client.define_singleton_method(:data) { |*| raise Lab::OkxPublic::Error, "HTTP 403" }
+    rows = (1..8).map { |id| row(id.to_s) }
+    okx = Okx.new(rows.to_h { |item| [item["sub_position_id"], closed(NOW - 3600)] })
+    _, counts = Lab::LeadCopyLateEnds.new(okx: okx, history: Lab::OkxMarkHistory.new(okx: client)).call(rows, now: NOW)
+    assert_equal({ "failed" => 5, "not_asked" => 3 }, counts)
   end
 
   def test_what_okx_does_not_say_stays_unknown
