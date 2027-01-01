@@ -8,13 +8,15 @@ require_relative "research_store"
 require_relative "lead_watch_notifications"
 require_relative "lead_watch_store"
 require_relative "lead_copy_result"
+require_relative "lead_copy_leverage"
 
 module ZeroXDA
   module TradingLab
     # Read-only counts that explain what the lead watcher did over a window: how many openings it
     # saw, which of them the freshness policy let through and why the rest were held back, how many
     # notifications were queued and delivered, and how closes relate to announced openings. `copies`
-    # adds what copying those openings would have returned on average. Counts and averages only: no
+    # adds what copying those openings would have returned on average, and `leverage` the same with the
+    # stake levered; that one reads OKX, so it is there only when a `history` is given. Counts and averages only: no
     # trader code, owner reference, instrument or price ever appears, because the answer may be published.
     class LeadWatchReport
       S = ResearchStore::SCHEMA
@@ -22,8 +24,9 @@ module ZeroXDA
       MAX_HOURS = 168
       MAX_OPENINGS = 20_000
 
-      def initialize(store, clock: -> { Time.now.utc })
+      def initialize(store, history: nil, clock: -> { Time.now.utc })
         @store = store
+        @history = history
         @clock = clock
       end
 
@@ -31,7 +34,7 @@ module ZeroXDA
         raise ArgumentError, "hours must be #{MIN_HOURS}-#{MAX_HOURS}" unless hours.is_a?(Integer) && hours.between?(MIN_HOURS, MAX_HOURS)
         now = @clock.call.utc
         since = (now - (hours * 3600)).iso8601(6)
-        @store.with do |db|
+        report = @store.with do |db|
           {
             "window_hours" => hours,
             "at" => now.iso8601,
@@ -43,7 +46,11 @@ module ZeroXDA
             "traders" => traders(db, now),
             "subscriptions" => subscriptions(db)
           }
-        end.merge("copies" => LeadCopyResult.call(LeadWatchStore.new(@store).copies, now: now, since: now - (hours * 3600)))
+        end
+        rows = LeadWatchStore.new(@store).copies
+        report["copies"] = LeadCopyResult.call(rows, now: now, since: now - (hours * 3600))
+        report["leverage"] = LeadCopyLeverage.new(@history).call(rows, now: now) if @history
+        report
       end
 
       private

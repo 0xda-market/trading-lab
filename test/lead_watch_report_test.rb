@@ -103,6 +103,13 @@ class LeadWatchReportTest < Minitest::Test
       @watch.record_quotes({ events["opened"] => quote.("100"), events["disappeared"] => quote.("110") }, fallback_at: T0)
       copies = Lab::LeadWatchReport.new(@store, clock: -> { T0 + 300 }).call(hours: 1)["copies"]["all"]
       assert_equal [{ "late_entry" => 1 }, 1, 1], [copies["not_copyable"], copies["quoted"]["trades"], copies["together"]["traders"]]
+
+      # Levered from OKX's own history when one is given, at the leverage of the opening (20x).
+      calm = Hash.new { { open: BigDecimal("100"), low: BigDecimal("100"), high: BigDecimal("100") } }
+      history = Object.new
+      { load: nil, hours: calm, minutes: calm, funding: {}, maintenance: BigDecimal("0.005") }.each { |name, value| history.define_singleton_method(name) { |*| value } }
+      report = Lab::LeadWatchReport.new(@store, history: history, clock: -> { T0 + 300 }).call(hours: 1)
+      assert_equal [1, 20.0], report["leverage"].values_at("trades", "trader_leverage_median")
     end
   end
 
