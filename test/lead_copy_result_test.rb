@@ -78,7 +78,7 @@ class LeadCopyResultTest < Minitest::Test
     end
     assert_equal [10, "indicative gain"], call(rows)["all"]["together"].values_at("episodes", "verdict")
     # A position spanning otherwise separated episodes unifies all their market exposure.
-    rows << position(0, "110", age: 3600 + 9 * 172_800)
+    rows << position(5, "110", age: 3600 + 9 * 172_800)
     assert_equal [1, "too few episodes"], call(rows)["all"]["together"].values_at("episodes", "verdict")
   end
 
