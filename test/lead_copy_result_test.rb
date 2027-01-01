@@ -10,43 +10,108 @@ class LeadCopyResultTest < Minitest::Test
   Result = ZeroXDA::TradingLab::LeadCopyResult
   NOW = Time.utc(2027, 1, 2, 12)
 
+  DAY = 86_400
+
   # The leader enters at 100. The copy enters at the lab's ask 100.5 and leaves at the lab's bid.
   def position(trader, bid, status: "closed", age: 3600, **changes)
     opened = NOW - age
     { "unique_code" => "T#{trader}", "status" => status, "side" => "long", "open_price" => "100", "close_price" => bid,
-      "mark_price" => bid, "last_seen_at" => (NOW - 30).iso8601, "exchange_opened_at" => (opened - 300).iso8601, "entry_observed_at" => opened.iso8601,
+      "mark_price" => bid, "exchange_opened_at" => (opened - 300).iso8601, "entry_observed_at" => opened.iso8601,
       "exchange_closed_at" => (NOW - 400).iso8601, "exit_observed_at" => (NOW - 60).iso8601,
       "entry_quote" => { "status" => "fresh", "bid" => "100.4", "ask" => "100.5", "last" => "100.5" },
       "exit_quote" => { "status" => "fresh", "bid" => bid, "ask" => bid, "last" => bid } }.merge(changes.transform_keys(&:to_s))
   end
 
-  def call(rows, since: NOW - 7200)
-    Result.call(rows, now: NOW, since: since)
+  # `per_day` openings by five traders on each of `days` days; the block gives the exit price.
+  def record(days: 12, per_day: 5, **changes)
+    (0...days).flat_map { |day| (0...per_day).map { |index| position(index % 5, yield(day, index), age: 3600 + day * DAY, **changes) } }
   end
 
+  def call(rows, since: NOW - 7200)
+    Result.call(rows, since: since)
+  end
+
+  def together(rows) = call(rows)["all"]["together"]
+
   def test_the_result_shows_what_delay_and_fees_take_from_the_leader
-    together = call((0...20).map { |index| position(index % 5, "100.5") })["all"]["together"]
     # The leader made 0.5%, the copy bought and sold at the same price and paid two fees of 0.05%.
-    assert_equal({ "trades" => 20, "eligible" => 20, "traders" => 5, "effective_traders" => 5.0, "episodes" => 1, "wins" => 0, "leader" => 0.5, "before_fees" => 0.0, "after_fees" => -0.1, "reach" => nil,
-                   "median" => -0.1, "worst" => -0.1, "verdict" => "too few episodes" }, together)
+    assert_equal({ "trades" => 60, "of" => 60, "traders" => 5, "days" => 12, "effective_traders" => 5.0, "wins" => 0, "leader" => 0.5, "before_fees" => 0.0,
+                   "after_fees" => -0.1, "reach" => 0.0, "median" => -0.1, "worst" => -0.1, "verdict" => "indicative loss" }, together(record { "100.5" }))
   end
 
   def test_losers_kept_open_count_at_the_last_mark
-    rows = (0...20).map { |index| position(index % 5, "103") } + (0...20).map { |index| position(index % 5, "90", status: "open") }
-    all = call(rows)["all"]
-    assert_equal [2.388, "indicative marks"], all["closed"].values_at("after_fees", "verdict")
+    all = call(record { "103" } + record(status: "open") { "90" })["all"]
+    assert_equal [2.388, "indicative gain"], all["quoted"].values_at("after_fees", "verdict")
     # 90 / 100.5 - 1, less 0.1%
-    assert_equal [-10.548, 0], all["open"].values_at("after_fees", "wins")
+    assert_equal [-10.548, 0, nil], all["marked"].values_at("after_fees", "wins", "verdict")
     assert_equal(-4.08, all["together"]["after_fees"])
   end
 
-  def test_what_cannot_be_priced_is_counted_by_reason
-    rows = [position(1, "101", status: "close_unconfirmed"), position(1, "101", status: "close_pending"),
-            position(1, "101", status: "open", last_seen_at: (NOW - 601).iso8601), position(1, "101", status: "open", mark_price: nil),
-            position(1, "101", entry_quote: nil), position(1, "101", exchange_opened_at: (NOW - 90_000).iso8601)]
+  def test_an_opening_nobody_could_copy_is_left_out_and_never_blocks
+    refused = [position(1, "90", entry_quote: nil), position(1, "90", side: nil, entry_quote: nil),
+               position(1, "90", exchange_opened_at: (NOW - 90_000).iso8601, status: "open"),
+               position(1, "90", entry_quote: { "status" => "fresh", "bid" => "100", "ask" => nil, "last" => "100" })]
+    all = call(record { "103" } + refused * 30)["all"]
+    assert_equal({ "late_entry" => 30, "no_entry_quote" => 60, "unknown_side" => 30 }, all["not_copyable"])
+    assert_equal [60, 60, 2.388, "indicative gain"], all["together"].values_at("trades", "of", "after_fees", "verdict")
+  end
+
+  def test_a_copy_without_an_exit_quote_ends_at_the_last_mark
+    rows = [position(1, "101", status: "close_unconfirmed"), position(1, "101", status: "close_pending"), position(1, "101", exit_quote: nil),
+            position(1, "101", exchange_closed_at: (NOW - 9000).iso8601), position(1, "101", exit_quote: { "status" => "fresh", "bid" => nil, "ask" => "101", "last" => "101" })]
     all = call(rows)["all"]
-    assert_equal({ "close_not_confirmed" => 2, "late_entry" => 1, "no_entry_quote" => 1, "no_exit_quote" => 2 }, all["unmeasured"])
-    assert_equal({ "trades" => 0, "eligible" => 6, "traders" => 0, "verdict" => "too few trades" }, all["together"])
+    assert_equal [0, 5, 0], [all["quoted"]["trades"], all["marked"]["trades"], all["unknown_end"]]
+    assert_equal 5, all["quoted"]["of"]
+  end
+
+  def test_a_wide_book_is_paid_for_when_the_exit_was_quoted
+    wide = { "status" => "fresh", "bid" => "99.9", "ask" => "102", "last" => "101" }
+    assert_equal(-0.697, call(record(exit_quote: wide) { "101" })["all"]["quoted"]["after_fees"])
+    short = record(side: "short", exit_quote: wide) { "101" }
+    # Sold at the bid 100.4, bought back at the ask 102.
+    assert_equal(-1.694, call(short)["all"]["quoted"]["after_fees"])
+  end
+
+  def test_missing_ends_suppress_the_verdict_and_few_of_them_cannot_turn_it
+    lost = ->(count) { (0...count).map { |index| position(index % 5, "90", status: "open", mark_price: nil, age: 3600 + (index % 12) * DAY) } }
+    assert_equal [60, 160, "insufficient coverage"], together(record { "103" } + lost.(100)).values_at("trades", "of", "verdict")
+    assert_equal "indicative gain", together(record { "103" } + lost.(3))["verdict"]
+    # One copy in ten falls far below a small gain. Six unknown ends at that level leave nothing of it.
+    thin = record(per_day: 10) { |_, index| index == 0 ? "95" : "101.5" }
+    assert_equal "within luck", together(thin + lost.(6))["verdict"]
+  end
+
+  def test_one_rally_is_one_observation_however_many_traders_joined
+    rally = (0...200).map { |index| position(index % 20, "110") }
+    assert_equal [20, 1, nil, "too few days"], together(rally).values_at("traders", "days", "reach", "verdict")
+    # Eleven quiet days beside it do not make twelve equal observations.
+    quiet = (1..11).map { |day| position(day % 5, "110", age: 3600 + day * DAY) }
+    assert_equal [12, "too few days"], together(rally + quiet).values_at("days", "verdict")
+  end
+
+  def test_days_that_disagree_leave_the_result_within_luck
+    # Every trader loses on the same days, so the traders alone would show no spread at all.
+    assert_equal "within luck", together(record { |day, _| day.even? ? "110" : "93" })["verdict"]
+  end
+
+  def test_one_trader_cannot_prove_the_rest
+    many = record(per_day: 9) { "110" }.each_with_index { |row, index| row["unique_code"] = index % 9 < 5 ? "T0" : "T#{index % 9}" }
+    assert_equal "too few traders", together(many)["verdict"]
+    assert_equal "too few trades", together((0...100).map { |index| position(index % 4, "110") })["verdict"]
+    assert_equal({ "insufficient_data" => 4, "rarely_misses" => 1 }, call(many)["all"]["trader_verdicts"])
+  end
+
+  # The pace of the real record: 40 openings a day, a third of them hidden, some still open.
+  def test_a_record_like_the_real_one_reaches_a_verdict
+    rows = (0...14).flat_map do |day|
+      (0...40).map do |index|
+        hidden = index % 3 == 0
+        position(index % 14, (101 + (index + day) % 5).to_s, age: 3600 + day * DAY, status: index % 10 == 1 ? "open" : "closed",
+                 entry_quote: hidden ? nil : { "status" => "fresh", "bid" => "100.4", "ask" => "100.5", "last" => "100.5" })
+      end
+    end
+    all = call(rows)["all"]
+    assert_equal [560, 364, 14, "indicative gain"], [all["openings"], *all["together"].values_at("of", "days", "verdict")]
   end
 
   def test_the_window_holds_the_positions_opened_in_it
@@ -55,62 +120,14 @@ class LeadCopyResultTest < Minitest::Test
     assert_equal (NOW - 90_000).iso8601, result["all"]["first_opening"]
   end
 
-  def test_one_trader_cannot_prove_the_rest
-    many = (0...100).map { |index| position(index < 96 ? 0 : index, index < 96 ? "110" : "100") }
-    assert_equal "too few traders", call(many)["all"]["together"]["verdict"]
-    assert_equal "too few trades", call((0...100).map { |index| position(index % 4, "110") })["all"]["together"]["verdict"]
-    assert_equal({ "insufficient_data" => 4, "rarely_misses" => 1 }, call(many)["all"]["trader_verdicts"])
-  end
-
-  def test_overlapping_cross_trader_copies_are_one_episode
-    rows = (0...20).map { |index| position(index % 5, "110") }
-    report = call(rows)["all"]["together"]
-    assert_equal [1, nil, "too few episodes"], report.values_at("episodes", "reach", "verdict")
-  end
-
-  def test_separated_episodes_allow_only_an_indicative_verdict
-    rows = (0...10).flat_map do |day|
-      age = 3600 + day * 172_800
-      finish = NOW - age + 1800
-      (0...5).map do |trader|
-        position(trader, "110", age: age, exit_observed_at: finish.iso8601, exchange_closed_at: (finish - 60).iso8601)
-      end
-    end
-    assert_equal [10, "indicative gain"], call(rows)["all"]["together"].values_at("episodes", "verdict")
-    # A position spanning otherwise separated episodes unifies all their market exposure.
-    rows << position(5, "110", age: 3600 + 9 * 172_800)
-    assert_equal [1, "too few episodes"], call(rows)["all"]["together"].values_at("episodes", "verdict")
-  end
-
-  def test_unresolved_positions_block_population_verdicts
-    rows = (0...20).map { |index| position(index % 5, "110") }
-    rows += (0...50).map { |index| position(index % 5, "90", status: "open", last_seen_at: (NOW - 601).iso8601) }
-    rows += (0...50).map { |index| position(index % 5, "90", status: "close_pending") }
-    all = call(rows)["all"]
-    assert_equal [20, 120, "insufficient coverage"], all["together"].values_at("trades", "eligible", "verdict")
-    assert_equal "insufficient coverage", all["closed"]["verdict"]
-    assert_equal({"close_not_confirmed" => 50, "no_exit_quote" => 50}, all["unmeasured"])
-  end
-
-  def test_mark_is_indicative_and_a_last_price_cannot_replace_an_exit_side
-    rows = (0...20).map { |index| position(index % 5, "101", status: "open", exit_quote: nil) }
-    all = call(rows)["all"]
-    assert_equal [0.398, "indicative marks"], all["together"].values_at("after_fees", "verdict")
-    closed = (0...20).map do |index|
-      position(index % 5, "101", exit_quote: { "status" => "fresh", "bid" => "99.9", "ask" => "102", "last" => "101" })
-    end
-    assert_equal(-0.697, call(closed)["all"]["together"]["after_fees"])
-    closed.first["exit_quote"].delete("bid")
-    assert_equal({"no_exit_side" => 1}, call(closed)["all"]["unmeasured"])
-  end
-
   def test_an_empty_history_has_no_result
     assert_equal [0, nil, {}], call([])["all"].values_at("openings", "first_opening", "trader_verdicts")
   end
 
   def test_the_answer_names_no_trader_and_stays_short
-    json = JSON.generate(call((0...400).map { |index| position(index % 40, (90 + index % 21).to_s, status: index.odd? ? "open" : "closed") }))
+    rows = (0...6000).map { |index| position(index % 40, (90 + index % 21).to_s, status: index.odd? ? "open" : "closed", age: 3600 + (index % 90) * DAY) }
+    json = JSON.generate(call(rows, since: NOW - 90 * DAY))
     refute_match(/"T\d|100\.5/, json)
-    assert_operator json.bytesize, :<, 2_200
+    assert_operator json.bytesize, :<, 2_600
   end
 end

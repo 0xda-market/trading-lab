@@ -89,9 +89,9 @@ class LeadWatchReportTest < Minitest::Test
       assert_equal({ "watched" => 1, "last_outcome" => { "ok" => 1 }, "never_read_completely" => 0, "read_older_than_gap" => 0,
                      "read_age_seconds" => { "n" => 1, "min" => 60, "p50" => 60, "p90" => 60, "max" => 60 } }, report["traders"])
       assert_equal({ "total" => 1, "traders" => 1 }, report["subscriptions"])
-      # Nobody asked OKX for quotes here, so neither opening can be priced: 2 closed, 3 still open and seen late.
-      assert_equal [2, { "late_entry" => 1, "no_entry_quote" => 1 }], report["copies"]["all"].values_at("openings", "unmeasured")
-      assert_equal report["copies"]["all"].slice("openings", "unmeasured"), report["copies"]["window"].slice("openings", "unmeasured")
+      # Nobody asked OKX for quotes here, so neither opening could be copied: 2 had no price, 3 was seen late first.
+      assert_equal [2, { "late_entry" => 1, "no_entry_quote" => 1 }], report["copies"]["all"].values_at("openings", "not_copyable")
+      assert_equal report["copies"]["all"].slice("openings", "not_copyable"), report["copies"]["window"].slice("openings", "not_copyable")
     end
   end
 
@@ -102,7 +102,7 @@ class LeadWatchReportTest < Minitest::Test
       quote = ->(price) { ["BTC-USDT-SWAP", { "status" => "fresh", "last" => price, "bid" => price, "ask" => price, "fetched_at" => T0.iso8601 }] }
       @watch.record_quotes({ events["opened"] => quote.("100"), events["disappeared"] => quote.("110") }, fallback_at: T0)
       copies = Lab::LeadWatchReport.new(@store, clock: -> { T0 + 300 }).call(hours: 1)["copies"]["all"]
-      assert_equal [{ "late_entry" => 1 }, 1, 1], [copies["unmeasured"], copies["closed"]["trades"], copies["together"]["traders"]]
+      assert_equal [{ "late_entry" => 1 }, 1, 1], [copies["not_copyable"], copies["quoted"]["trades"], copies["together"]["traders"]]
     end
   end
 

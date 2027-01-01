@@ -608,22 +608,24 @@ whether it is announced, with its reasons (`fresh`, `late`, `first_read`, `blind
 seconds; notifications queued per kind and what the consumer did with them; and how confirmed closes relate to
 announced openings (a close can be told about a position whose opening never was).
 
-`copies` describes the equal-stake, unlevered paper returns of openings the watcher observed, across all traders.
-Closed copies require the actual directional bid or ask at both observations; a last price alone is insufficient.
-`leader`, `before_fees` and `after_fees` are descriptive averages in percent per measured trade. Fees are estimated
-at the configured taker rate on both sides. `open` values are indicative marks with hypothetical exit fees, and
-`together` mixes these marks and closed returns. Neither is an executable exit quote. `eligible` is the denominator
-for `trades`; the `unmeasured` reasons identify missing coverage. Any unresolved opening suppresses a directional
-cohort verdict, even for its closed subset. A cohort with an open, measured position has an `indicative marks` verdict.
+`copies` answers whether copying pays at all: every opening the watcher saw live, of every trader, as percent per trade,
+unlevered, on equal stakes and after a taker fee on both sides. `leader` is his own result, `before_fees` what the lab's
+delay leaves of it and `after_fees` what the follower keeps.
 
-The report compares trades from at least five effective traders and ten distinct exposure episodes, also requiring
-five effective episodes by trade count. An episode links overlapping holding intervals across all instruments and
-traders, or intervals separated by less than 24 hours. `reach` adds twice the trader-cluster and episode-cluster
-standard errors, and is null when the time sample is insufficient. Even `indicative gain` and `indicative loss`
-are exploratory signs, not proof of repeatable profitability. This heuristic is intentionally conservative about
-shared market movements. `trader_verdicts` contains the legacy descriptive closed-trade scorecard counts.
-`window` holds the positions opened in the last N hours, `all` the whole record. Funding is not counted, and the
-traders are those people chose to follow, not a random sample.
+- **Left out.** `not_copyable` counts openings a follower could not have entered, all known at the opening: hidden or
+  without a quote, seen late, without a side.
+- **Ends.** Every other opening has to end, because closed trades alone flatter a trader who keeps his losers open.
+  `quoted` copies left at the bid or ask the lab kept at a confirmed close. `marked` ones are still open, were never
+  confirmed closed or have no usable exit quote, and are valued at the trader's last mark. A mark is an indication, not
+  an offer, so `quoted` has its own result. `unknown_end` counts copies with neither.
+- **Reach.** Traders move together when the market does, so one UTC day of openings counts as one observation. `reach`
+  adds two standard errors by trader and two by day. Positions held for days still tie neighbouring days together.
+- **Verdict.** It needs 20 trades, 10 days, five traders' worth of trades and an end for 95% of the copies (`of`), and
+  the missing ones must not be able to turn the sign. `indicative gain` and `indicative loss` are signs to test
+  further, not proof. Inside the reach it is `within luck`.
+
+`window` holds the positions opened in the last N hours, so it rarely has the days for a verdict; `all` is the whole
+record. Funding is not counted, and the traders are those people chose to follow, not a random sample.
 
 The **Request watcher report**
 workflow runs it in the watcher's container through infra's Relay jobs and prints the answer.
