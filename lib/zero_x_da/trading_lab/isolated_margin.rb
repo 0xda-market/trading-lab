@@ -30,8 +30,13 @@ module ZeroXDA
       end
 
       # Reads each contract once for all of its copies.
-      def load(items)
-        items.group_by { |item| item["instrument"] }.each { |name, same| @history.load(name, same.map { |item| item[:from] }.min, same.map { |item| item[:to] }.max) }
+      def load(items, snapshot: nil)
+        items.group_by { |item| item["instrument"] }.each do |name, same|
+          last = same.map { |item| item[:to] }.max
+          # Candle queries exclude their upper bound. The bank also needs the snapshot's opening mark.
+          last += 1 if last == snapshot && (last % HOUR).zero?
+          @history.load(name, same.map { |item| item[:from] }.min, last)
+        end
       end
 
       # What the follower received at each settlement while in, as a share of the notional at entry.
@@ -46,7 +51,7 @@ module ZeroXDA
       # When the mark price first left less margin than OKX requires: [the end of that candle, true], or
       # nil. An hour the follower was in only in part is read by the minute before it counts. When only a
       # minute he was in in part went that far, nobody can say: [the end of the minute, false].
-      def liquidated_at(item, times, payments)
+      def liquidated_at(item, times, payments, conservative: false)
         hours = @history.hours(item["instrument"])
         doubt = nil
         (item[:from] / HOUR * HOUR...item[:to]).step(HOUR) do |hour|
@@ -64,6 +69,7 @@ module ZeroXDA
 
             # An edge extreme may fall outside the holding. A later full candle can still prove liquidation.
             doubt ||= [[at + MINUTE, item[:to]].min, false]
+            return doubt if conservative
           end
         end
         doubt

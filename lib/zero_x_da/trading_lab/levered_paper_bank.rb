@@ -35,11 +35,12 @@ module ZeroXDA
         @start, @now = ms(Time.parse(bank.fetch("started_at").to_s)), ms(now)
         skipped = Hash.new(0)
         items = rows.filter_map do |row|
-          item = LeadCopyResult.copy(row, now)
+          item = LeadCopyResult.copy(fill_times(row), now)
+          next if item["entered"] > now
           reason = refusal(item, BigDecimal(bank.fetch("max_trader_leverage")))
           reason ? (skipped[reason] += 1; nil) : item.merge(ending(item, now))
         end
-        @margin.load(items)
+        @margin.load(items, snapshot: @now)
         copies = items.filter_map { |item| fate(item) || (skipped["no_history"] += 1; nil) }
         braked = run(bank, copies, brakes: true)
         braked["skipped"] = skipped.merge(braked["skipped"]).sort.to_h
@@ -50,6 +51,17 @@ module ZeroXDA
       private
 
       def ms(time) = (time.to_r * 1000).to_i
+
+      # A follower can act only once both the event and its execution price are available.
+      def fill_times(row)
+        timed = row.dup
+        { "entry_observed_at" => "opening_quote_at", "exit_observed_at" => "closing_quote_at" }.each do |event, quote|
+          observed = LeadTraderScore.parse_time(row[event])
+          fetched = LeadTraderScore.parse_time(row[quote])
+          timed[event] = row[quote] if observed && fetched && fetched > observed
+        end
+        timed
+      end
 
       def refusal(item, most)
         return item["refused"] if item["refused"]
@@ -65,6 +77,7 @@ module ZeroXDA
           return { exit: BigDecimal(item["exit_quote"].fetch(LeadCopyResult.side(item, "exit")).to_s), gone: true, **IsolatedMargin.path(item, item["held"]) }
         end
         left = item["status"] != "open" && LeadTraderScore.parse_time(item["exit_observed_at"])
+        left = Time.at((left.to_r / 60).ceil * 60).utc if left
         gone = left ? left.between?(item["entered"], now) : false
         { gone: gone, **IsolatedMargin.path(item, (gone ? left : now) - item["entered"]) }
       end
@@ -72,10 +85,11 @@ module ZeroXDA
       # Its funding, and when and how the copy leaves. In doubt a stake is gone.
       def fate(item)
         payments = @margin.funding(item)
-        at, = @margin.liquidated_at(item, @leverage, payments)
-        price = item[:exit] || (item[:gone] ? @history.price(item["instrument"], item[:to]) : nil)
+        at, = @margin.liquidated_at(item, @leverage, payments, conservative: true)
+        price = item[:exit]
+        price ||= @history.price(item["instrument"], item[:to]) if item[:gone] && !at
         item.merge(payments: payments, exit: price, leaves: at || (item[:gone] ? item[:to] : nil), liquidated: !at.nil?)
-      rescue OkxMarkHistory::Missing
+      rescue OkxMarkHistory::Missing, OkxPublic::Error
         nil
       end
 
@@ -84,14 +98,18 @@ module ZeroXDA
         @open, @closed, @skipped = {}, [], Hash.new(0)
         @drawdown, @deepest, @paused_until, @resting, @over = BigDecimal("0"), BigDecimal("0"), 0, false, nil
         @cut = 0
-        events = copies.flat_map { |item| [[item[:from], 1, item], *(item[:leaves] ? [[item[:leaves], 0, item]] : [])] }
-        # A copy gone in the very moment it came in still comes in first.
-        events = events.map { |at, order, item| [at, order.zero? && at <= item[:from] ? 2 : order, item] }
+        events = copies.flat_map { |item| [[item[:from], 1, item], *(item[:leaves] && item[:leaves] > item[:from] ? [[item[:leaves], 0, item]] : [])] }
         hours = ((@start / HOUR + 1) * HOUR..@now).step(HOUR).map { |at| [at, 3, nil] }
-        (events + hours).sort_by.with_index { |(at, order, _), index| [at, order, index] }.each do |at, order, item|
-          leave(item) if item && order != 1
+        ordered = (events + hours).sort_by.with_index { |(at, order, _), index| [at, order, index] }
+        ordered.chunk { |at, _, _| at }.each do |at, batch|
+          batch.each { |_, order, item| leave(item) if order.zero? }
           measure(at)
-          enter(item, at, brakes) if order == 1
+          batch.each do |_, order, item|
+            next unless order == 1
+            enter(item, at, brakes)
+            leave(item) if item[:leaves] == at
+            measure(at)
+          end
         end
         measure(@now)
         summary(brakes)

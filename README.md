@@ -246,7 +246,7 @@ Successful pages are cached in memory for 60 seconds (at most 64 queries) so Min
 under the OKX limit; failures are not cached. OKX rate limiting returns 503 `upstream_rate_limited`,
 other upstream failures return 502 `upstream_unavailable`.
 
-© 2026 aiaiaiai · aiaiaiai.org
+© 2026–2027 aiaiaiai · aiaiaiai.org
 
 ## Copy a real lead trader (paper)
 
@@ -471,7 +471,7 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab screen-
 - Nothing about the bank is stored but its rules: its state is computed from the watcher's events and quotes each time, so it cannot drift from the evidence.
 
 **Levered paper bank.** `paper_bank_3x` in the watcher report (not served over HTTP yet) is the bank `screened-3x` (migration 025): 1000 USDT that copies the same chosen traders from its start, as the strategy the `leverage` section measures would with a limited bank.
-- Each opening gets 2% of equity as isolated margin at 3x, one position per coin. Traders above 20x are not copied. Entries, exits, liquidation and funding are those of `copies` and `leverage`, so a position leaves when the watcher sees it gone. When only a minute it was held in part could have liquidated it, the stake counts as lost.
+- Each opening gets 2% of equity as isolated margin at 3x, one position per coin. Traders above 20x are not copied. Entries, exits, liquidation and funding are those of `copies` and `leverage`, with fills no earlier than their quotes. A missing exit quote uses the first minute open at or after disappearance. Simultaneous closes settle together before new entries. When only a minute it was held in part could have liquidated it, the stake counts as lost.
 - It brakes by itself on the fall of its equity from the peak, open copies at OKX's hourly mark: stakes are halved from 7% and quartered from 12%; from 18% nothing opens for a week; from 25% it stops for good. `without_brakes` is the same bank without them, to show what they cost or save.
 - Its rules are fixed until it has a verdict's worth of record. Changing one means another bank with its own start. Only the rules are stored, so a contract OKX stops serving drops out of the replay and is counted as `no_history`.
 

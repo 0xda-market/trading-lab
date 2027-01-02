@@ -101,6 +101,8 @@ class LeadWatchReportTest < Minitest::Test
       events = @store.with { |db| db.exec("SELECT id, kind FROM trading_lab.lead_position_events WHERE sub_position_id = '2' AND kind IN ('opened', 'disappeared')").to_h { |row| row.values_at("kind", "id") } }
       quote = ->(price) { ["BTC-USDT-SWAP", { "status" => "fresh", "last" => price, "bid" => price, "ask" => price, "fetched_at" => T0.iso8601 }] }
       @watch.record_quotes({ events["opened"] => quote.("100"), events["disappeared"] => quote.("110") }, fallback_at: T0)
+      stored = @watch.copies.find { |row| row["sub_position_id"] == "2" }
+      assert_equal [T0, T0], stored.values_at("opening_quote_at", "closing_quote_at").map { |at| Time.parse(at) }
       copies = Lab::LeadWatchReport.new(@store, clock: -> { T0 + 300 }).call(hours: 1)["copies"]["all"]
       assert_equal [{ "late_entry" => 1 }, 1, 1], [copies["not_copyable"], copies["quoted"]["trades"], copies["together"]["traders"]]
 

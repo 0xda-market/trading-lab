@@ -120,6 +120,45 @@ class LeveredPaperBankTest < Minitest::Test
     assert_equal [1, 7.5, 1000.0], result.values_at("cut_stakes", "max_drawdown", "equity")
   end
 
+  def test_cash_and_coin_wait_for_quotes
+    rows = [opening("A", 1, exit: "100", closing_quote_at: (T0 + 3 * 3600 + 10).iso8601),
+            opening("A", 3, exit: "110"), opening("B", 5, opening_quote_at: (T0 + 5 * 3600 + 30).iso8601)]
+    result = bank(rows, hours: 5)
+    assert_equal [1, 0, { "coin_taken" => 1 }], result.values_at("closed", "open", "skipped")
+  end
+
+  def test_missing_exit_waits_for_the_next_minute_and_errors_are_local
+    row = opening("A", 1, exit: "100", exit_quote: nil, exit_observed_at: (T0 + 7201).iso8601)
+    assert_equal 1, bank([row], hours: 2.01)["open"]
+    history = FakeHistory.new({ "B-USDT-SWAP" => { 1 => [100, 60, 100] } })
+    def history.price(*) = raise(ZeroXDA::TradingLab::OkxPublic::Error, "offline")
+    result = bank([row, opening("B", 1, exit: "100", exit_quote: nil)], history)
+    assert_equal [1, { "no_history" => 1 }, 900.0], result.values_at("liquidated", "skipped", "equity")
+  end
+
+  def test_a_later_crash_cannot_delay_a_conservative_loss
+    history = FakeHistory.new({ "A-USDT-SWAP" => { 1 => [100, 60, 100], 3 => [100, 60, 100] } })
+    first = opening("A", 1, entry_observed_at: (T0 + 3610).iso8601)
+    result = bank([first, opening("B", 2, exit: "110")], history)
+    assert_equal [1, 1, 913.5], result.values_at("liquidated", "cut_stakes", "equity")
+  end
+
+  def test_simultaneous_exits_do_not_create_a_peak_or_a_pause
+    rows = [opening("A", 1, exit: "130"), opening("B", 1, exit: "70"), opening("C", 3, exit: "100")]
+    [rows, rows.reverse].each do |order|
+      result = bank(order, stake_share: "0.25")
+      assert_equal [1000.0, 0.0, 3, {}], result.values_at("peak", "max_drawdown", "closed", "skipped")
+    end
+  end
+
+  def test_snapshot_hour_is_inside_the_exclusive_history_bound
+    history = FakeHistory.new
+    def history.load(_name, _from, to) = @loaded_until = to
+    def history.loaded_until = @loaded_until
+    bank([opening("A", 1)], history, hours: 10)
+    assert_equal (T0.to_i + 36_000) * 1000 + 1, history.loaded_until
+  end
+
   def test_the_answer_names_nothing_and_stays_short
     rows = (0...400).map { |index| opening("C#{index % 30}", index, exit: %w[90 104 111][index % 3], unique_code: "TRADER") }
     json = JSON.generate(bank(rows, hours: 500))
