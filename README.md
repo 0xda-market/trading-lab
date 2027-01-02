@@ -246,7 +246,7 @@ Successful pages are cached in memory for 60 seconds (at most 64 queries) so Min
 under the OKX limit; failures are not cached. OKX rate limiting returns 503 `upstream_rate_limited`,
 other upstream failures return 502 `upstream_unavailable`.
 
-© 2026 aiaiaiai · aiaiaiai.org
+© 2026–2027 aiaiaiai · aiaiaiai.org
 
 ## Copy a real lead trader (paper)
 
@@ -469,6 +469,11 @@ TRADING_LAB_DATABASE_URL=postgres://... bundle exec ruby bin/trading-lab screen-
 - It copies an opening when its trader was among the 10 best of the latest screening finished before the watcher saw it. The copy enters at the quote the watcher kept at the opening (the ask for a long, the bid for a short), leaves at the observed bid/ask on confirmation of the close (cash stays committed when that quote is missing) and is unlevered, so it loses at most its stake. An opening without a fresh quote or a side, or one the cash or the trader cap cannot cover, is counted in `skipped` by reason.
 - The answer: `equity`, `cash`, `return`, `realized_pnl`, `unrealized_pnl` (open copies at the trader's latest mark), wins and losses, `max_drawdown_realized`, open copies, the last 20 closes and the result per trader.
 - Nothing about the bank is stored but its rules: its state is computed from the watcher's events and quotes each time, so it cannot drift from the evidence.
+
+**Levered paper bank.** `paper_bank_3x` in the watcher report (not served over HTTP yet) is the bank `screened-3x` (migration 025): 1000 USDT that copies the same chosen traders from its start, as the strategy the `leverage` section measures would with a limited bank.
+- Each opening gets 2% of equity as isolated margin at 3x, one position per coin. Traders above 20x are not copied. Entries, exits, liquidation and funding are those of `copies` and `leverage`, with fills no earlier than their quotes. A missing exit quote uses the first minute open at or after disappearance. Simultaneous closes settle together before new entries. When only a minute it was held in part could have liquidated it, the stake counts as lost.
+- It brakes by itself on the fall of its equity from the peak, open copies at OKX's hourly mark: stakes are halved from 7% and quartered from 12%; from 18% nothing opens for a week; from 25% it stops for good. `without_brakes` is the same bank without them, to show what they cost or save.
+- Its rules are fixed until it has a verdict's worth of record. Changing one means another bank with its own start. Only the rules are stored, so a contract OKX stops serving drops out of the replay and is counted as `no_history`.
 
 **BTC paper experiment.** `GET /v1/paper/quant` (bearer token) answers what the four models of `quant-replay` would have won or lost on the five-minute BTC windows that `capture-quant` recorded. It is paper only.
 - The service scores each finished window of `/var/lib/quant` once, in the background, and stores the result (migration 024). It only reads that directory, so the capture's volume can be mounted read-only. A window that was scored is not scored again after a release changes a model.

@@ -25,11 +25,14 @@ module ZeroXDA
       # `budget` bounds the whole report: at the shared spacing, about ten minutes of requests.
       def initialize(okx: OkxPublic.new(throttle: OkxReplayHistory::THROTTLE, min_interval: 0.22), budget: 2_500)
         @okx, @remaining = okx, budget
-        @hours, @funding, @maintenance, @minutes = {}, {}, {}, {}
+        @loaded, @hours, @funding, @maintenance, @minutes = {}, {}, {}, {}, {}
       end
 
       # Reads the hours and funding of a contract once for all the copies between these times.
       def load(instrument, from, to)
+        known = @loaded[instrument]
+        return if known && known.first <= from && known.last >= to
+        @loaded[instrument] = [from, to]
         @hours[instrument] = attempt { candles(instrument, "1H", HOUR, from / HOUR * HOUR, to) }
         @funding[instrument] = attempt { settlements(instrument, from, to) }
         @maintenance[instrument] = attempt { tier(instrument) }

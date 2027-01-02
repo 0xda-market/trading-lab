@@ -184,6 +184,10 @@ class PaperBankTest < Minitest::Test
       refute ledger.key?("nickname")
       assert_equal [nil, [{ "venue" => "okx", "code" => CHOSEN }]], ledger["trader"].values_at("name", "identities")
       assert_nil Lab::PaperBankStore.new(@store).bank("nope")
+      assert_equal [[CHOSEN, "3"]], Lab::PaperBankStore.new(@store).openings("test").last.to_a
+      levered, = Lab::PaperBankStore.new(@store).openings("screened-3x")
+      assert_equal %w[1000 0.02 3 20 5 10], levered.values_at("starting_cash", "stake_share", "leverage", "max_trader_leverage", "fee_bps", "chosen")
+      assert_nil Lab::PaperBankStore.new(@store).bank("screened-3x"), "it cannot be replayed without OKX's history"
       screened = Lab::PaperBankStore.new(@store).bank
       assert_equal ["screened", "1000.0", 10], [screened["name"], screened.dig("rules", "starting_cash"), screened.dig("rules", "chosen")]
     end

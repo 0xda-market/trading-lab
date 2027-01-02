@@ -101,6 +101,8 @@ class LeadWatchReportTest < Minitest::Test
       events = @store.with { |db| db.exec("SELECT id, kind FROM trading_lab.lead_position_events WHERE sub_position_id = '2' AND kind IN ('opened', 'disappeared')").to_h { |row| row.values_at("kind", "id") } }
       quote = ->(price) { ["BTC-USDT-SWAP", { "status" => "fresh", "last" => price, "bid" => price, "ask" => price, "fetched_at" => T0.iso8601 }] }
       @watch.record_quotes({ events["opened"] => quote.("100"), events["disappeared"] => quote.("110") }, fallback_at: T0)
+      stored = @watch.copies.find { |row| row["sub_position_id"] == "2" }
+      assert_equal [T0, T0], stored.values_at("opening_quote_at", "closing_quote_at").map { |at| Time.parse(at) }
       copies = Lab::LeadWatchReport.new(@store, clock: -> { T0 + 300 }).call(hours: 1)["copies"]["all"]
       assert_equal [{ "late_entry" => 1 }, 1, 1], [copies["not_copyable"], copies["quoted"]["trades"], copies["together"]["traders"]]
 
@@ -110,6 +112,8 @@ class LeadWatchReportTest < Minitest::Test
       { load: nil, hours: calm, minutes: calm, funding: {}, maintenance: BigDecimal("0.005") }.each { |name, value| history.define_singleton_method(name) { |*| value } }
       report = Lab::LeadWatchReport.new(@store, history: history, clock: -> { T0 + 300 }).call(hours: 1)
       assert_equal [1, 20.0], report["leverage"].values_at("trades", "trader_leverage_median")
+      # The levered bank starts when the lab is migrated, after these openings.
+      assert_equal [0, 1000.0], report["paper_bank_3x"].values_at("openings", "equity")
     end
   end
 
